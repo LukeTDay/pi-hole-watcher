@@ -1,0 +1,1698 @@
+#!/usr/bin/env python3
+"""Pi-hole + NETGEAR router DNS watchdog.
+
+Stdlib only: no Pi-hole scripts/APIs and no OS mail tools are used, so Pi-hole
+and OS updates do not remove or replace this monitor. Watches stable user-facing
+configuration sources:
+  * /etc/pihole/pihole.toml (parsed with tomllib, full semantic diff)
+  * /etc/pihole/gravity.db (allow/deny lists, adlists, clients, groups)
+  * /etc/pihole/hosts/custom.list, /etc/dnsmasq.d/*.conf, /etc/hosts
+  * pihole-FTL service state
+  * router WAN DNS settings (NETGEAR web UI, read-only)
+
+Sends one overview email per state change. No repeats while unchanged.
+"""
+import argparse
+import base64
+import copy
+import json
+import logging
+import os
+import random
+import re
+import smtplib
+import socket
+import sqlite3
+import ssl
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
+from pathlib import Path
+
+CONFIG_PATH = "/etc/pihole-watch/config.json"
+PIHOLE_DIR = Path("/etc/pihole")
+PIHOLE_TOML = PIHOLE_DIR / "pihole.toml"
+GRAVITY_DB = PIHOLE_DIR / "gravity.db"
+CUSTOM_LIST = PIHOLE_DIR / "hosts" / "custom.list"
+DNSMASQ_D = Path("/etc/dnsmasq.d")
+ETC_HOSTS = Path("/etc/hosts")
+DEFAULT_STATE = "/var/lib/pihole-watch/state.json"
+DEFAULT_LOG = "/var/log/pihole-watch.log"
+
+# Package/Pi-hole update commands (manual or automatic) do not generate alerts.
+# Must match mutating commands only: e.g. dpkg --print-foreign-architectures or
+# apt list are read-only queries and must NOT suppress alerts.
+UPDATE_DIRECT_RE = re.compile(
+    r"apt\.systemd\.daily"
+    r"|/opt/pihole/update\.sh"
+    r"|/opt/pihole/piholeCheckout\.sh"
+    r"|(?:^|/)(?:unattended-upgrade|unattended-upgrades|rpi-update|raspi-config|"
+    r"needrestart|update-initramfs)(?:\s|$)"
+    r"|pihole\s+(?:-up\b|updatePihole|updatecore|updateweb|updatecheckout)",
+    re.I,
+)
+APT_MUTATING_TOKENS = {
+    "update", "upgrade", "dist-upgrade", "full-upgrade", "install", "remove",
+    "purge", "autoremove", "autoclean", "reinstall", "build-dep",
+    "dselect-upgrade", "satisfy", "safe-upgrade",
+}
+DPKG_MUTATING_TOKENS = {
+    "--configure", "--unpack", "--install", "--remove", "--purge",
+    "--triggers-only", "--set-selections", "-i", "-r", "-P",
+}
+
+
+def _is_update_command(cmd):
+    if not cmd:
+        return False
+    if UPDATE_DIRECT_RE.search(cmd):
+        return True
+    toks = cmd.split()
+    for i, tok in enumerate(toks):
+        low = tok.lower()
+        if re.search(r"(?:^|/)(?:apt|apt-get|aptitude)$", low):
+            if any(t.lower() in APT_MUTATING_TOKENS for t in toks[i + 1:]):
+                return True
+        elif re.search(r"(?:^|/)dpkg$", low):
+            if any(t in DPKG_MUTATING_TOKENS or t.startswith("--force-") for t in toks[i + 1:]):
+                return True
+    return False
+# Pi-hole's updatechecker and FTL prestart touch /etc/pihole/versions on every
+# start/check, so that file is intentionally NOT a marker.
+UPDATE_MARKER_FILES = (
+    "/var/log/dpkg.log",
+    "/var/log/apt/history.log",
+    "/var/log/unattended-upgrades/unattended-upgrades.log",
+)
+UPDATE_MARKER_WINDOW = 300  # seconds after package/update activity
+UPDATE_POST_GRACE = 120  # seconds after an observed update process finishes
+GRAVITY_CMD_RE = re.compile(
+    r"/opt/pihole/gravity\.sh|pihole\s+updateGravity|pihole\s+-g\b", re.I
+)
+
+DOMAINLIST_LABELS = {
+    0: "allow (exact)",
+    1: "deny (exact)",
+    2: "allow (regex)",
+    3: "deny (regex)",
+}
+
+log = logging.getLogger("pihole-watch")
+
+
+# --------------------------------------------------------------------------
+# Configuration / logging / state
+# --------------------------------------------------------------------------
+
+def load_config():
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def setup_logging(log_path=None):
+    handlers = [logging.StreamHandler(sys.stdout)]
+    if log_path:
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+            handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+        except OSError:
+            pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
+    )
+
+
+def load_state(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+            if isinstance(state, dict):
+                return state
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        log.warning("Could not read state file %s: %s (starting fresh)", path, exc)
+    return {}
+
+
+def save_state(path, state):
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Pi-hole snapshot
+# --------------------------------------------------------------------------
+
+class SnapshotError(Exception):
+    pass
+
+
+def _clean_lines(text):
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s and not s.startswith("#"):
+            lines.append(s)
+    return lines
+
+
+def _jsonable(value):
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    return str(value)
+
+
+def flatten_mapping(obj, prefix=""):
+    out = {}
+    if isinstance(obj, dict):
+        for key in obj:
+            path = f"{prefix}.{key}" if prefix else str(key)
+            out.update(flatten_mapping(obj[key], path))
+    elif isinstance(obj, list):
+        out[prefix] = _jsonable(obj)
+    else:
+        out[prefix] = _jsonable(obj)
+    return out
+
+
+_ftl_cache = {"ts": 0.0, "value": None}
+
+
+def ftl_service_state():
+    now = time.time()
+    if now - _ftl_cache["ts"] < 10 and _ftl_cache["value"] is not None:
+        return _ftl_cache["value"]
+    try:
+        p = subprocess.run(
+            ["systemctl", "is-active", "pihole-FTL"],
+            capture_output=True, text=True, timeout=5,
+        )
+        value = (p.stdout or p.stderr or "unknown").strip().splitlines()[0]
+    except Exception as exc:
+        value = f"unknown ({exc})"
+    _ftl_cache["ts"] = now
+    _ftl_cache["value"] = value
+    return value
+
+
+def read_gravity():
+    con = sqlite3.connect(
+        f"file:{GRAVITY_DB}?mode=ro", uri=True, timeout=5,
+    )
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+
+        def map_groups(table, id_col):
+            out = {}
+            try:
+                for rid, gid in con.execute(
+                    f"SELECT {id_col}, group_id FROM {table} ORDER BY group_id"
+                ):
+                    out.setdefault(rid, []).append(gid)
+            except sqlite3.OperationalError:
+                pass
+            return out
+
+        dl_groups = map_groups("domainlist_by_group", "domainlist_id")
+        ad_groups = map_groups("adlist_by_group", "adlist_id")
+        cl_groups = map_groups("client_by_group", "client_id")
+
+        domainlist = []
+        for rid, typ, domain, enabled, comment in con.execute(
+            "SELECT id, type, domain, enabled, comment FROM domainlist ORDER BY id"
+        ):
+            domainlist.append({
+                "type": int(typ),
+                "domain": domain or "",
+                "enabled": bool(enabled),
+                "comment": comment or "",
+                "groups": sorted(dl_groups.get(rid, [])),
+            })
+        domainlist.sort(key=lambda r: json.dumps(r, sort_keys=True))
+
+        adlist = []
+        for rid, address, enabled, typ, comment in con.execute(
+            "SELECT id, address, enabled, type, comment FROM adlist ORDER BY id"
+        ):
+            adlist.append({
+                "address": address or "",
+                "enabled": bool(enabled),
+                "type": int(typ) if typ is not None else 0,
+                "comment": comment or "",
+                "groups": sorted(ad_groups.get(rid, [])),
+            })
+        adlist.sort(key=lambda r: json.dumps(r, sort_keys=True))
+
+        clients = []
+        for rid, ip, comment in con.execute(
+            "SELECT id, ip, comment FROM client ORDER BY id"
+        ):
+            clients.append({
+                "ip": ip or "",
+                "comment": comment or "",
+                "groups": sorted(cl_groups.get(rid, [])),
+            })
+        clients.sort(key=lambda r: json.dumps(r, sort_keys=True))
+
+        groups = []
+        try:
+            for gid, name, enabled in con.execute(
+                'SELECT id, name, enabled FROM "group" ORDER BY id'
+            ):
+                groups.append({
+                    "id": int(gid),
+                    "name": name or "",
+                    "enabled": bool(enabled),
+                })
+            groups.sort(key=lambda r: json.dumps(r, sort_keys=True))
+        except sqlite3.OperationalError:
+            pass
+
+        return {
+            "domainlist": domainlist,
+            "adlist": adlist,
+            "clients": clients,
+            "groups": groups,
+        }
+    finally:
+        con.close()
+
+
+def read_pihole_snapshot():
+    snap = {}
+
+    # 1. Main configuration, full semantic parse.
+    try:
+        raw = PIHOLE_TOML.read_bytes()
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise SnapshotError(f"cannot read {PIHOLE_TOML}: {exc}") from exc
+    snap["config"] = flatten_mapping(parsed)
+
+    # 2. Allow/deny lists etc.
+    try:
+        snap["gravity"] = read_gravity()
+    except Exception as exc:
+        raise SnapshotError(f"cannot read {GRAVITY_DB}: {exc}") from exc
+
+    # 3. Local DNS overrides.
+    try:
+        snap["custom_list"] = _clean_lines(CUSTOM_LIST.read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        snap["custom_list"] = []
+    except OSError as exc:
+        raise SnapshotError(f"cannot read {CUSTOM_LIST}: {exc}") from exc
+
+    # 4. Extra dnsmasq snippets (only content-relevant lines).
+    dnsmasq = {}
+    try:
+        if DNSMASQ_D.is_dir():
+            for p in sorted(DNSMASQ_D.glob("*.conf")):
+                try:
+                    dnsmasq[p.name] = _clean_lines(p.read_text(encoding="utf-8", errors="replace"))
+                except OSError as exc:
+                    dnsmasq[p.name] = [f"<unreadable: {exc}>"]
+    except OSError:
+        pass
+    snap["dnsmasq_d"] = dnsmasq
+
+    # 5. Hosts file overrides.
+    try:
+        snap["etc_hosts"] = _clean_lines(ETC_HOSTS.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        snap["etc_hosts"] = []
+
+    # 6. Service health.
+    snap["ftl_state"] = ftl_service_state()
+    return snap
+
+
+# --------------------------------------------------------------------------
+# Router (NETGEAR BE9300 web UI) read-only monitoring
+# --------------------------------------------------------------------------
+
+class RouterError(Exception):
+    pass
+
+
+class RouterBusy(RouterError):
+    pass
+
+
+class RouterParseError(RouterError):
+    pass
+
+
+class RouterClient:
+    def __init__(self, cfg, cookie=None):
+        self.base = str(cfg["url"]).rstrip("/")
+        self.username = cfg["username"]
+        self.password = cfg["password"]
+        self.cookie = dict(cookie or {})
+        self.ctx = ssl._create_unverified_context()
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self.ctx)
+        )
+
+    def _open(self, path, data=None, headers=None, timeout=10):
+        hdrs = {
+            "User-Agent": "Mozilla/5.0 (Pi-hole-Watch)",
+            "Accept": "*/*",
+        }
+        if headers:
+            hdrs.update(headers)
+        if self.cookie:
+            hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookie.items())
+        req = urllib.request.Request(self.base + path, data=data, headers=hdrs)
+        resp = self.opener.open(req, timeout=timeout)
+        for sc in (resp.headers.get_all("Set-Cookie") or []):
+            m = re.match(r"\s*([^=;\s]+)=([^;]*)", sc)
+            if m:
+                self.cookie[m.group(1)] = m.group(2)
+        return resp, resp.read().decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _encode_password(password):
+        first = base64.b64encode(password.encode("utf-8")).decode("ascii")
+        chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ="
+        wrapped = random.choice(chars) + first + random.choice(chars)
+        return base64.b64encode(wrapped.encode("ascii")).decode("ascii")
+
+    def login(self):
+        _, html = self._open("/")
+        m = re.search(r'var\s+ts\s*=\s*"(\d+)"', html)
+        if not m:
+            raise RouterParseError("router login page changed: no timestamp found")
+        ts = m.group(1)
+        data = urllib.parse.urlencode({
+            "submit_flag": "admin_login",
+            "username": self.username,
+            "password": self._encode_password(self.password),
+        }).encode()
+
+        # NOTE: router requires the literal space in its query string, encoded.
+        _, body = self._open(
+            "/apply.cgi?%20timestamp=" + ts,
+            data=data,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": self.base + "/",
+            },
+        )
+        result = body.strip()
+        if result == "3":
+            raise RouterBusy("another admin session is logged in; not taking it over")
+        if result == "5":
+            raise RouterError("router rejected the admin login (wrong credentials?)")
+        if "jwt_local" not in self.cookie:
+            raise RouterError(f"router login produced no session cookie (response {result[:60]!r})")
+
+    def fetch_dns(self):
+        if not self.cookie:
+            self.login()
+        last_err = None
+        for attempt in range(2):
+            try:
+                _, html = self._open("/BAS_ether.htm")
+            except urllib.error.HTTPError as exc:
+                last_err = f"HTTP {exc.code} fetching BAS_ether.htm"
+                self.cookie = {}
+                if attempt == 0:
+                    self.login()
+                    continue
+                raise RouterError(last_err) from exc
+            if "ether_get_dns_assign" in html:
+                return parse_router_dns(html)
+            last_err = "WAN DNS page returned login page or unexpected layout"
+            if attempt == 0:
+                self.cookie = {}
+                self.login()
+        raise RouterParseError(
+            f"{last_err}; router firmware may have changed the page format"
+        )
+
+
+def parse_router_dns(html):
+    def grab(name):
+        m = re.search(
+            r'var\s+' + re.escape(name) + r'\s*=\s*["\']([^"\']*)["\']', html
+        )
+        if not m:
+            raise RouterParseError(f"router field {name} not found (firmware changed?)")
+        return m.group(1)
+
+    assign = grab("ether_get_dns_assign")
+    dns1 = grab("ether_get_dns1")
+    dns2 = grab("ether_get_dns2")
+    if assign == "0":
+        mode = "automatic (ISP DNS)"
+    elif assign == "1":
+        mode = "custom (static DNS)"
+    else:
+        mode = f"unknown ({assign})"
+    return {
+        "wan_dns_mode": mode,
+        "wan_dns_mode_raw": assign,
+        "wan_dns1": dns1,
+        "wan_dns2": dns2,
+    }
+
+
+# --------------------------------------------------------------------------
+# Diffing / report composition
+# --------------------------------------------------------------------------
+
+def fmt_value(value):
+    if value is None:
+        return "<absent>"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, sort_keys=True)
+    return str(value)
+
+
+def _row_desc(row, kind):
+    if kind == "domainlist":
+        label = DOMAINLIST_LABELS.get(row["type"], f"type {row['type']}")
+        extra = []
+        if not row["enabled"]:
+            extra.append("disabled")
+        if row["comment"]:
+            extra.append(f"comment={row['comment']!r}")
+        if row["groups"]:
+            extra.append(f"groups={row['groups']}")
+        return f"{label}: {row['domain']}" + (f" [{', '.join(extra)}]" if extra else "")
+    if kind == "adlist":
+        return "blocklist (name withheld)"
+    if kind == "clients":
+        extra = []
+        if row["comment"]:
+            extra.append(f"comment={row['comment']!r}")
+        if row["groups"]:
+            extra.append(f"groups={row['groups']}")
+        return f"{row['ip']}" + (f" [{', '.join(extra)}]" if extra else "")
+    if kind == "groups":
+        return f"group {row['name']} (id {row['id']}, {'enabled' if row['enabled'] else 'disabled'})"
+    return json.dumps(row, sort_keys=True)
+
+
+def _diff_rows(old_rows, new_rows, key_fields):
+    def key(row):
+        return tuple(row.get(f) for f in key_fields)
+
+    om = {key(r): r for r in old_rows}
+    nm = {key(r): r for r in new_rows}
+    added = [nm[k] for k in nm if k not in om]
+    removed = [om[k] for k in om if k not in nm]
+    modified = [(om[k], nm[k]) for k in nm if k in om and om[k] != nm[k]]
+    return added, removed, modified
+
+
+def get_local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.168.1.1", 80))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return None
+
+
+def humanize_highlights(highlights, pihole_changed, router_changed, new_router=None):
+    """Translate technical diff highlights into plain-English change types and meanings."""
+    types = []
+    meanings = []
+
+    def add(t, m=None):
+        if t not in types:
+            types.append(t)
+        if m and m not in meanings:
+            meanings.append(m)
+
+    for h in highlights:
+        if h == "pihole-FTL service is active again":
+            add("Pi-hole DNS service is working again", "Ad blocking is operational again.")
+            continue
+        m = re.match(r"^Pi-hole blocking is now (DISABLED|ENABLED)", h)
+        if m:
+            if m.group(1) == "DISABLED":
+                add("Ad blocking was turned OFF",
+                    "Pi-hole has stopped blocking ads and trackers for every device on your network. "
+                    "Ads and websites that were previously blocked can load again until ad blocking is turned back on.")
+            else:
+                add("Ad blocking was turned back ON",
+                    "Pi-hole is blocking ads and trackers again.")
+            continue
+        m = re.match(r"^ALLOW rule added: (?:allow \((exact|regex)\) )?(.+)$", h)
+        if m:
+            kind, domain = m.groups()
+            suffix = " (pattern match)" if kind == "regex" else ""
+            add(f"A website was ALLOWED through ad blocking: {domain}{suffix}",
+                f"{domain} was added to the allow list, so Pi-hole will no longer block it.")
+            continue
+        m = re.match(r"^ALLOW rule added \(disabled\): (.+)$", h)
+        if m:
+            add(f"An allow rule was added but left switched OFF: {m.group(1)}",
+                f"{m.group(1)} will not be allowed through while this rule is switched off.")
+            continue
+        m = re.match(r"^Block rule added: (?:deny \((exact|regex)\) )?(.+)$", h)
+        if m:
+            kind, domain = m.groups()
+            add(f"A website was added to the block list: {domain}" + (" (pattern match)" if kind == "regex" else ""),
+                f"Pi-hole will now block {domain}.")
+            continue
+        m = re.match(r"^Allow rule removed: (.+?) \(", h)
+        if m:
+            add(f"An allow rule was REMOVED: {m.group(1)}",
+                f"{m.group(1)} will be blocked again if it appears on a blocklist.")
+            continue
+        m = re.match(r"^Block rule removed: (.+?) \(", h)
+        if m:
+            add(f"A blocking rule was removed: {m.group(1)}",
+                f"{m.group(1)} will no longer be blocked by this rule.")
+            continue
+        m = re.match(r"^ALLOW rule enabled: (.+)$", h)
+        if m:
+            add(f"An allow rule was switched ON: {m.group(1)}",
+                f"{m.group(1)} is now allowed through ad blocking.")
+            continue
+        m = re.match(r"^Allow/deny rule changed: (.+)$", h)
+        if m:
+            add(f"An allow/block rule was changed: {m.group(1)}",
+                f"The allow/block rule for {m.group(1)} was modified; check the technical details below.")
+            continue
+        if h == "Blocklist DISABLED":
+            add("A blocklist was TURNED OFF",
+                "A blocklist was disabled. Domains on that list are no longer blocked unless another blocklist covers them. "
+                "(Blocklist names are withheld from alert emails.)")
+            continue
+        if h == "Blocklist removed":
+            add("A blocklist was REMOVED",
+                "A blocklist was removed. Domains on that list are no longer blocked unless another blocklist covers them. "
+                "(Blocklist names are withheld from alert emails.)")
+            continue
+        if h.startswith("Blocklist added"):
+            if "(disabled)" in h:
+                add("A blocklist was added but switched OFF",
+                    "A new blocklist was installed but is switched off, so it will not block anything until it is turned on. "
+                    "(Blocklist names are withheld from alert emails.)")
+            else:
+                add("A new blocklist was added",
+                    "A new blocklist was added and is active, so domains on it will now be blocked. "
+                    "(Blocklist names are withheld from alert emails.)")
+            continue
+        if h == "Blocklist enabled":
+            add("A blocklist was turned back ON",
+                "A blocklist was enabled again, so domains on it will be blocked. "
+                "(Blocklist names are withheld from alert emails.)")
+            continue
+        if h == "Blocklist changed":
+            add("A blocklist setting was changed",
+                "A blocklist setting was modified. Blocklist names and comments are withheld from alert emails; "
+                "enabled/disabled state and counts are shown below.")
+            continue
+        m = re.match(r"^Client rule (added|changed|removed): (.+)$", h)
+        if m:
+            add(f"A device rule was {m.group(1)}: {m.group(2)}",
+                "A device's Pi-hole group or rule was changed, so it may follow different ad-blocking rules.")
+            continue
+        m = re.match(r"^Local DNS entry (added|removed): (.+)$", h)
+        if m:
+            add(f"A local DNS entry was {m.group(1)}: {m.group(2)}",
+                "A custom name-to-address mapping in Pi-hole was changed. This can change where a device or website name points on your network.")
+            continue
+        m = re.match(r"^dnsmasq config (added|changed|removed): (.+)$", h)
+        if m:
+            add(f"Extra DNS rule file was {m.group(1)}: {m.group(2)}",
+                "A custom DNS rule file was changed in /etc/dnsmasq.d. This can change what Pi-hole blocks or resolves.")
+            continue
+        m = re.match(r"^/etc/hosts entry (added|removed): (.+)$", h)
+        if m:
+            add(f"A system hosts entry was {m.group(1)}: {m.group(2)}",
+                "A name-to-address mapping in the system hosts file was changed. This can redirect a hostname on this device.")
+            continue
+        m = re.match(r"^pihole-FTL service is now (.+)$", h)
+        if m:
+            state = m.group(1)
+            if state == "active":
+                add("Pi-hole DNS service is working again", "Ad blocking is operational again.")
+            else:
+                add(f"Pi-hole DNS service is NOT running ({state})",
+                    "Pi-hole's DNS service is not running, so ad blocking is not working right now.")
+            continue
+        m = re.match(r"^Pi-hole setting changed: ([^:]+):", h)
+        if m:
+            path = m.group(1)
+            if path == "dns.upstreams":
+                add("Pi-hole's upstream DNS servers were changed",
+                    "Pi-hole now asks different DNS servers when it looks up a website. This can change which sites resolve or get blocked.")
+            elif path in ("dns.hosts", "dns.cnameRecords", "dns.revServers"):
+                add("Local DNS records were changed",
+                    "Pi-hole's custom local DNS records were changed, which can change where a name points.")
+            elif path in ("misc.dnsmasq_lines", "misc.etc_dnsmasq_d"):
+                add("Extra DNS rules were changed",
+                    "Custom DNS rules were changed, which can change what Pi-hole blocks or resolves.")
+            elif path.startswith("dhcp."):
+                add("Pi-hole DHCP settings were changed",
+                    "Settings for devices getting their network details from Pi-hole were changed.")
+            elif path.startswith("webserver."):
+                add("Pi-hole web interface settings were changed",
+                    "Settings for the Pi-hole admin web page were changed.")
+            else:
+                add(f"Pi-hole setting was changed: {path}",
+                    "A Pi-hole configuration setting was changed. See the technical details below for the old and new values.")
+            continue
+        m = re.match(r"^Router WAN DNS mode changed: (.+)$", h)
+        if m:
+            if new_router is not None and new_router.get("wan_dns_mode_raw") == "0":
+                add("Router DNS was set to AUTOMATIC (ISP DNS) — Pi-hole blocking is NOT working",
+                    "The router now lets your internet provider choose its DNS server. "
+                    "Devices using the router for DNS go straight to your ISP instead of Pi-hole, "
+                    "so ads and trackers are NOT being blocked.")
+            elif new_router is not None and new_router.get("wan_dns_mode_raw") == "1":
+                add("Router DNS was set to CUSTOM (static DNS)",
+                    f"The router now uses manually configured DNS servers "
+                    f"({new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}). "
+                    "If these point to Pi-hole, ad blocking works; otherwise DNS traffic may bypass Pi-hole.")
+            else:
+                add("The router's DNS mode was changed",
+                    "The router switched how it chooses DNS servers. This can change which DNS server handles your internet traffic.")
+            continue
+        m = re.match(r"^Router (Primary|Secondary) WAN DNS changed: (.+)$", h)
+        if m:
+            add(f"The router's {m.group(1).lower()} DNS server was changed: {m.group(2)}",
+                "The router's DNS server setting changed. Devices that get their DNS from the router may now use a different DNS provider, which can bypass Pi-hole ad blocking or redirect websites.")
+            continue
+
+    if not types:
+        if router_changed:
+            add("The router's DNS settings were changed",
+                "The DNS servers your router uses were changed, which can affect ad blocking and website lookups.")
+        elif pihole_changed:
+            add("Pi-hole configuration was changed",
+                "Pi-hole's settings were modified. See the technical details below.")
+    return types, meanings
+
+
+def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now,
+                   pihole_ip=None):
+    """Return (subject, body) or None when nothing changed."""
+    highlights = []
+    sections = []
+    pihole_changed = False
+    router_changed = False
+    allow_relevant = False
+    blocking_old = None
+    blocking_new = None
+
+    # ---- Pi-hole config ----
+    old_cfg = old_pihole.get("config", {})
+    new_cfg = new_pihole.get("config", {})
+    blocking_old = old_cfg.get("dns.blocking.active")
+    blocking_new = new_cfg.get("dns.blocking.active")
+    cfg_lines = []
+    for path in sorted(set(old_cfg) | set(new_cfg)):
+        ov = old_cfg.get(path)
+        nv = new_cfg.get(path)
+        if ov == nv:
+            continue
+        has_o = path in old_cfg
+        has_n = path in new_cfg
+        cfg_lines.append(
+            f"{path}: {fmt_value(ov) if has_o else '<absent>'} -> "
+            f"{fmt_value(nv) if has_n else '<absent>'}"
+        )
+        if path == "dns.blocking.active":
+            if nv is False:
+                highlights.append("Pi-hole blocking is now DISABLED" + (" (was enabled)" if ov is True else ""))
+            elif nv is True:
+                highlights.append("Pi-hole blocking is now ENABLED" + (" (was disabled)" if ov is False else ""))
+        if path in (
+            "dns.upstreams", "dns.hosts", "dns.cnameRecords", "dns.revServers",
+            "misc.dnsmasq_lines", "misc.etc_dnsmasq_d", "dns.dnssec",
+            "dns.domain", "dhcp.active", "dhcp.router", "webserver.port",
+            "webserver.domain", "dns.listeningMode", "dns.port",
+        ):
+            allow_relevant = True
+            highlights.append(f"Pi-hole setting changed: {path}: {fmt_value(ov) if has_o else '<absent>'} -> {fmt_value(nv) if has_n else '<absent>'}")
+    if cfg_lines:
+        pihole_changed = True
+        sections.append(("Pi-hole configuration (pihole.toml)", cfg_lines))
+
+    # ---- Gravity DB ----
+    og = old_pihole.get("gravity", {})
+    ng = new_pihole.get("gravity", {})
+    grav_sections = []
+
+    # domainlist
+    added, removed, modified = _diff_rows(
+        og.get("domainlist", []), ng.get("domainlist", []), ("type", "domain")
+    )
+    dl_lines = []
+    for row in added:
+        dl_lines.append("+ " + _row_desc(row, "domainlist"))
+        if row["type"] in (0, 2) and row["enabled"]:
+            allow_relevant = True
+            highlights.append(f"ALLOW rule added: {DOMAINLIST_LABELS.get(row['type'])} {row['domain']}")
+        elif row["type"] in (0, 2):
+            highlights.append(f"Allow rule added (disabled): {row['domain']}")
+        elif row["type"] in (1, 3) and row["enabled"]:
+            highlights.append(f"Block rule added: {DOMAINLIST_LABELS.get(row['type'])} {row['domain']}")
+    for row in removed:
+        dl_lines.append("- " + _row_desc(row, "domainlist"))
+        if row["type"] in (0, 2):
+            highlights.append(f"Allow rule removed: {row['domain']} ({DOMAINLIST_LABELS.get(row['type'])})")
+            allow_relevant = True
+        elif row["type"] in (1, 3):
+            highlights.append(f"Block rule removed: {row['domain']} ({DOMAINLIST_LABELS.get(row['type'])})")
+    for old_row, new_row in modified:
+        dl_lines.append(
+            f"~ {old_row['domain']} ({DOMAINLIST_LABELS.get(old_row['type'], old_row['type'])}): "
+            f"{_row_desc(old_row, 'domainlist')} -> {_row_desc(new_row, 'domainlist')}"
+        )
+        if old_row["type"] in (0, 2) and (new_row["enabled"] and not old_row["enabled"]):
+            allow_relevant = True
+            highlights.append(f"ALLOW rule enabled: {new_row['domain']}")
+        if (old_row["enabled"] != new_row["enabled"] and old_row["type"] in (0, 2)
+                and new_row["enabled"]):
+            allow_relevant = True
+        if old_row.get("comment") != new_row.get("comment") or old_row.get("groups") != new_row.get("groups"):
+            if old_row["type"] in (0, 2):
+                allow_relevant = True
+        if new_row["type"] in (0, 2) and new_row["enabled"]:
+            allow_relevant = True
+        if old_row.get("comment") != new_row.get("comment") or old_row.get("groups") != new_row.get("groups") or old_row.get("enabled") != new_row.get("enabled"):
+            highlights.append(f"Allow/deny rule changed: {new_row['domain']}")
+    if dl_lines:
+        pihole_changed = True
+        grav_sections.append(("Domain allow/deny lists (gravity.db)", dl_lines))
+
+    # adlist
+    added, removed, modified = _diff_rows(
+        og.get("adlist", []), ng.get("adlist", []), ("address",)
+    )
+    ad_lines = []
+    for row in added:
+        ad_lines.append("+ blocklist added (" + ("enabled" if row["enabled"] else "disabled") + "; name withheld)")
+        highlights.append("Blocklist added" + ("" if row["enabled"] else " (disabled)"))
+        # Adding an enabled blocklist tightens filtering; it is not an allow-content change.
+    for row in removed:
+        ad_lines.append("- blocklist removed (name withheld)")
+        highlights.append("Blocklist removed")
+        allow_relevant = True
+    for old_row, new_row in modified:
+        field_changes = []
+        if old_row["enabled"] != new_row["enabled"]:
+            field_changes.append(f"enabled: {fmt_value(old_row['enabled'])} -> {fmt_value(new_row['enabled'])}")
+        if old_row.get("type") != new_row.get("type"):
+            field_changes.append(f"type: {fmt_value(old_row.get('type'))} -> {fmt_value(new_row.get('type'))}")
+        if old_row.get("comment") != new_row.get("comment"):
+            field_changes.append("comment changed")
+        if old_row.get("groups") != new_row.get("groups"):
+            field_changes.append(f"groups: {fmt_value(old_row.get('groups'))} -> {fmt_value(new_row.get('groups'))}")
+        ad_lines.append(
+            "~ blocklist changed: " + ("; ".join(field_changes) if field_changes else "settings changed")
+            + " (name withheld)"
+        )
+        if old_row["enabled"] and not new_row["enabled"]:
+            highlights.append("Blocklist DISABLED")
+            allow_relevant = True
+        elif not old_row["enabled"] and new_row["enabled"]:
+            highlights.append("Blocklist enabled")
+        else:
+            highlights.append("Blocklist changed")
+    if ad_lines:
+        pihole_changed = True
+        grav_sections.append(("Blocklist changes (names withheld)", ad_lines))
+
+    # clients / groups
+    added, removed, modified = _diff_rows(
+        og.get("clients", []), ng.get("clients", []), ("ip",)
+    )
+    cl_lines = []
+    for row in added:
+        cl_lines.append("+ " + _row_desc(row, "clients"))
+        highlights.append(f"Client rule added: {row['ip']} groups={row['groups']}")
+    for row in removed:
+        cl_lines.append("- " + _row_desc(row, "clients"))
+        highlights.append(f"Client rule removed: {row['ip']}")
+    for old_row, new_row in modified:
+        cl_lines.append(f"~ {_row_desc(old_row, 'clients')} -> {_row_desc(new_row, 'clients')}")
+        highlights.append(f"Client rule changed: {old_row['ip']}")
+    if cl_lines:
+        pihole_changed = True
+        grav_sections.append(("Client rules", cl_lines))
+
+    added, removed, modified = _diff_rows(
+        og.get("groups", []), ng.get("groups", []), ("id",)
+    )
+    gr_lines = []
+    for row in added:
+        gr_lines.append("+ " + _row_desc(row, "groups"))
+    for row in removed:
+        gr_lines.append("- " + _row_desc(row, "groups"))
+    for old_row, new_row in modified:
+        gr_lines.append(f"~ {_row_desc(old_row, 'groups')} -> {_row_desc(new_row, 'groups')}")
+    if gr_lines:
+        pihole_changed = True
+        grav_sections.append(("Groups", gr_lines))
+    sections.extend(grav_sections)
+
+    # ---- custom.list ----
+    old_cl = old_pihole.get("custom_list", [])
+    new_cl = new_pihole.get("custom_list", [])
+    cl_lines = []
+    for line in new_cl:
+        if line not in old_cl:
+            cl_lines.append("+ " + line)
+            highlights.append(f"Local DNS entry added: {line}")
+            allow_relevant = True
+    for line in old_cl:
+        if line not in new_cl:
+            cl_lines.append("- " + line)
+            highlights.append(f"Local DNS entry removed: {line}")
+    if cl_lines:
+        pihole_changed = True
+        sections.append(("Local DNS entries (custom.list)", cl_lines))
+
+    # ---- dnsmasq.d ----
+    old_dm = old_pihole.get("dnsmasq_d", {})
+    new_dm = new_pihole.get("dnsmasq_d", {})
+    dm_lines = []
+    for name in sorted(set(old_dm) | set(new_dm)):
+        ov = old_dm.get(name)
+        nv = new_dm.get(name)
+        if ov == nv:
+            continue
+        if ov is None:
+            dm_lines.append(f"+ {name}:")
+            dm_lines.extend("    " + x for x in nv)
+            highlights.append(f"dnsmasq config added: {name}")
+            allow_relevant = True
+        elif nv is None:
+            dm_lines.append(f"- {name}:")
+            dm_lines.extend("    " + x for x in ov)
+            highlights.append(f"dnsmasq config removed: {name}")
+            allow_relevant = True
+        else:
+            dm_lines.append(f"~ {name}:")
+            for x in ov:
+                if x not in nv:
+                    dm_lines.append(f"    - {x}")
+            for x in nv:
+                if x not in ov:
+                    dm_lines.append(f"    + {x}")
+            highlights.append(f"dnsmasq config changed: {name}")
+            allow_relevant = True
+    if dm_lines:
+        pihole_changed = True
+        sections.append(("dnsmasq snippets (/etc/dnsmasq.d)", dm_lines))
+
+    # ---- /etc/hosts ----
+    old_eh = old_pihole.get("etc_hosts", [])
+    new_eh = new_pihole.get("etc_hosts", [])
+    eh_lines = []
+    for line in new_eh:
+        if line not in old_eh:
+            eh_lines.append("+ " + line)
+            highlights.append(f"/etc/hosts entry added: {line}")
+            allow_relevant = True
+    for line in old_eh:
+        if line not in new_eh:
+            eh_lines.append("- " + line)
+            highlights.append(f"/etc/hosts entry removed: {line}")
+    if eh_lines:
+        pihole_changed = True
+        sections.append(("/etc/hosts", eh_lines))
+
+    # ---- FTL service state ----
+    old_ftl = old_pihole.get("ftl_state", "unknown")
+    new_ftl = new_pihole.get("ftl_state", "unknown")
+    if old_ftl != new_ftl:
+        pihole_changed = True
+        sections.append(("Pi-hole FTL service", [f"state: {old_ftl} -> {new_ftl}"]))
+        if new_ftl != "active":
+            highlights.append(f"pihole-FTL service is now {new_ftl}")
+        else:
+            highlights.append("pihole-FTL service is active again")
+
+    # ---- Router ----
+    if old_router is not None and new_router is not None and old_router != new_router:
+        rlines = []
+        labels = {
+            "wan_dns_mode": "WAN DNS mode",
+            "wan_dns_mode_raw": "WAN DNS mode (raw)",
+            "wan_dns1": "Primary WAN DNS",
+            "wan_dns2": "Secondary WAN DNS",
+        }
+        if old_router.get("wan_dns_mode_raw") != new_router.get("wan_dns_mode_raw"):
+            ov = old_router.get("wan_dns_mode")
+            nv = new_router.get("wan_dns_mode")
+            rlines.append(f"{labels['wan_dns_mode']}: {ov} -> {nv}")
+            highlights.append(f"Router WAN DNS mode changed: {ov} -> {nv}")
+        for k in ("wan_dns1", "wan_dns2"):
+            if old_router.get(k) != new_router.get(k):
+                rlines.append(f"{labels[k]}: {old_router.get(k)} -> {new_router.get(k)}")
+                highlights.append(f"Router {labels[k]} changed: {old_router.get(k)} -> {new_router.get(k)}")
+        if rlines:
+            router_changed = True
+            sections.append(("Router WAN DNS settings", rlines))
+
+    if not pihole_changed and not router_changed:
+        return None
+
+    router_auto = (
+        new_router is not None and new_router.get("wan_dns_mode_raw") == "0"
+    )
+    if pihole_ip is None:
+        pihole_ip = get_local_ip() or "this Raspberry Pi"
+    # ---- Subject / severity ----
+    high_severity = (
+        blocking_new is False
+        or allow_relevant
+        or router_changed
+        or new_ftl != "active"
+        or router_auto
+    )
+    human_types, human_meanings = humanize_highlights(highlights, pihole_changed, router_changed, new_router)
+    if router_auto and not any("automatic" in m.lower() for m in human_meanings):
+        human_meanings.insert(0,
+            "IMPORTANT: The router is using AUTOMATIC ISP DNS, so devices using the router "
+            "for DNS bypass Pi-hole. Pi-hole blocking is NOT working until the router's DNS "
+            f"server is set to Pi-hole ({pihole_ip}).")
+    parts = []
+    if router_auto:
+        parts.append("Router DNS automatic - Pi-hole NOT blocking")
+    if blocking_old is True and blocking_new is False:
+        parts.append("Ad blocking turned OFF")
+    elif blocking_old is False and blocking_new is True:
+        parts.append("Ad blocking turned back ON")
+    if allow_relevant and blocking_new is not False:
+        if any("ALLOWED" in t for t in human_types):
+            parts.append("Website allowed through ad blocking")
+        else:
+            parts.append("Settings changed to allow content")
+    elif pihole_changed and not parts:
+        parts.append("Pi-hole settings changed")
+    if router_changed:
+        parts.append("Router DNS changed")
+    if not parts:
+        parts.append("change detected")
+    tag = "ALERT" if high_severity else "NOTICE"
+    severity = "HIGH" if high_severity else "NOTICE"
+    subject = f"[{tag}] " + " | ".join(parts[:3]) + f" ({hostname})"
+
+    # ---- Body ----
+    lines = []
+    if high_severity:
+        lines.append("############################################################")
+        lines.append("#                                                          #")
+        lines.append("#          !!!  PI-HOLE SECURITY ALERT  !!!                #")
+        lines.append("#                                                          #")
+        lines.append("############################################################")
+    else:
+        lines.append("------------------------------------------------------------")
+        lines.append("                    PI-HOLE WATCH NOTICE                    ")
+        lines.append("------------------------------------------------------------")
+    lines.append(f"Severity: {severity}")
+    lines.append(f"Host: {hostname}")
+    lines.append(f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    lines.append(f"Ad blocking: {'ON (enabled)' if blocking_new is True else ('OFF (disabled)' if blocking_new is False else fmt_value(blocking_new))}")
+    if new_router is not None:
+        router_line = (
+            f"Router DNS: {new_router.get('wan_dns_mode')} — "
+            f"{new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}"
+        )
+        if router_auto:
+            router_line += "   [WARNING: DNS bypasses Pi-hole - ad blocking NOT working]"
+        lines.append(router_line)
+    if router_auto:
+        lines.append("")
+        lines.append("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        lines.append("!!  IMPORTANT: PI-HOLE BLOCKING IS NOT WORKING           !!")
+        lines.append("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        lines.append("Your router is using AUTOMATIC (ISP) DNS:")
+        lines.append(f"  DNS servers: {new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}")
+        lines.append("Devices that use the router for DNS send their DNS requests to your ISP")
+        lines.append("instead of Pi-hole, so ads and trackers are NOT being blocked.")
+        lines.append(f"To make Pi-hole blocking work, set the router's DNS servers to {pihole_ip} (Pi-hole).")
+        lines.append("")
+    lines.append("WHAT KIND OF CHANGE HAPPENED")
+    if human_types:
+        for t in human_types[:40]:
+            lines.append(f"  ! {t}")
+        if len(human_types) > 40:
+            lines.append(f"  ! ... and {len(human_types) - 40} more")
+    else:
+        lines.append("  ! Pi-hole configuration changed (see technical details below)")
+    lines.append("")
+    lines.append("WHAT THIS MEANS")
+    if human_meanings:
+        for m in human_meanings[:40]:
+            lines.append(f"  * {m}")
+        if len(human_meanings) > 40:
+            lines.append(f"  * ... and {len(human_meanings) - 40} more")
+    else:
+        lines.append("  * See the technical details below for what changed.")
+    lines.append("")
+    enabled_count = len([r for r in ng.get("adlist", []) if r.get("enabled")])
+    disabled_count = len([r for r in ng.get("adlist", []) if not r.get("enabled")])
+    lines.append(f"CURRENT BLOCKLISTS: {enabled_count} enabled, {disabled_count} disabled")
+    lines.append("  (Blocklist names, URLs and comments are withheld from alert emails.)")
+    lines.append("")
+    lines.append("TECHNICAL DETAILS (for reference)")
+    for title, slines in sections:
+        lines.append(f"[{title}]")
+        for sl in slines[:200]:
+            lines.append("  " + sl)
+        if len(slines) > 200:
+            lines.append(f"  ... {len(slines) - 200} more lines")
+        lines.append("")
+    lines.append(
+        "ACTION: Review the change above. This is a one-time alert for this change; "
+        "it will not repeat while the configuration stays the same."
+    )
+    body = "\n".join(lines) + "\n"
+    return subject, body
+
+
+# --------------------------------------------------------------------------
+# Email
+# --------------------------------------------------------------------------
+
+def send_email(email_cfg, subject, body):
+    recipients = email_cfg["to"]
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    msg = EmailMessage()
+    msg["From"] = email_cfg["from"]
+    msg["To"] = ", ".join(recipients)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid()
+    msg.set_content(body)
+
+    host = email_cfg.get("smtp_host", "smtp.gmail.com")
+    port = int(email_cfg.get("smtp_port", 587))
+    timeout = int(email_cfg.get("timeout", 25))
+    ctx = ssl.create_default_context()
+
+    if email_cfg.get("smtp_ssl"):
+        server = smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx)
+    else:
+        server = smtplib.SMTP(host, port, timeout=timeout)
+    try:
+        server.ehlo()
+        if not email_cfg.get("smtp_ssl"):
+            server.starttls(context=ctx)
+            server.ehlo()
+        server.login(email_cfg["username"], email_cfg["password"])
+        server.send_message(msg, from_addr=email_cfg["from"], to_addrs=recipients)
+    finally:
+        try:
+            server.quit()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# State helpers / daemon
+# --------------------------------------------------------------------------
+
+def _combine(old_pihole, old_router, new_pihole, new_router, hostname):
+    return compose_report(
+        old_pihole, new_pihole, old_router, new_router,
+        hostname, datetime.now().astimezone(),
+    )
+
+
+def _proc_pids():
+    me = {os.getpid(), os.getppid()}
+    try:
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        pids = []
+    return [p for p in pids if p not in me]
+
+
+def _read_cmdline(pid):
+    try:
+        raw = open(f"/proc/{pid}/cmdline", "rb").read()
+    except OSError:
+        return ""
+    if not raw:
+        return ""
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+
+
+def _proc_cmdlines():
+    return (_read_cmdline(p) for p in _proc_pids())
+
+
+def _matching_process(regex):
+    for cmd in _proc_cmdlines():
+        if cmd and regex.search(cmd):
+            return cmd
+    return None
+
+
+def _find_update_process():
+    for pid in _proc_pids():
+        cmd = _read_cmdline(pid)
+        if cmd and _is_update_command(cmd):
+            return cmd
+    return None
+
+
+def _lock_holder_pid(lock_path):
+    """Return PID holding a lock on lock_path, via read-only /proc/locks parse."""
+    try:
+        st = os.stat(lock_path)
+    except OSError:
+        return None
+    target = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}".lower()
+    try:
+        f = open("/proc/locks", "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    with f:
+        for line in f:
+            toks = line.split()
+            idx = None
+            for i, tok in enumerate(toks):
+                if (len(tok) > 4 and tok.count(":") == 2
+                        and tok[0] in "0123456789abcdefABCDEF"
+                        and tok.lower() == target):
+                    idx = i
+                    break
+            if idx is None:
+                continue
+            for j in range(idx - 1, max(-1, idx - 4), -1):
+                if toks[j].isdigit():
+                    return int(toks[j])
+    return None
+
+
+def update_in_progress():
+    """Return a reason string if a package/Pi-hole update is running (manual or automatic).
+
+    Updates (sudo apt update/upgrade/install, sudo pihole -up, ...) are suppressed;
+    manual configuration changes (pihole disable/allow, config edits, etc.) are not.
+    """
+    cmd = _find_update_process()
+    if cmd:
+        return f"process: {cmd[:110]}"
+    for lock_path in (
+        "/var/lib/dpkg/lock-frontend",
+        "/var/lib/dpkg/lock",
+        "/var/cache/apt/archives/lock",
+    ):
+        pid = _lock_holder_pid(lock_path)
+        if pid is not None:
+            return f"lock holder pid {pid}: {lock_path}"
+    return None
+
+
+def gravity_update_running():
+    cmd = _matching_process(GRAVITY_CMD_RE)
+    return f"process: {cmd[:120]}" if cmd else None
+
+
+def recent_update_marker():
+    now = time.time()
+    for path in UPDATE_MARKER_FILES:
+        try:
+            age = now - os.path.getmtime(path)
+        except OSError:
+            continue
+        if 0 <= age <= UPDATE_MARKER_WINDOW:
+            return f"{os.path.basename(path)} changed {int(age)}s ago"
+    return None
+
+
+def maintenance_activity():
+    return update_in_progress() or recent_update_marker()
+
+
+def _try_send(config, subject, body):
+    try:
+        send_email(config["email"], subject, body)
+        return True
+    except Exception as exc:
+        log.error("Email send failed: %s: %s", type(exc).__name__, exc)
+        return False
+
+
+def _router_check(config, state, save, router_client):
+    """Fetch router DNS, update cookie/failure state, return (snapshot|None, error|None)."""
+    router_cfg = config.get("router", {})
+    try:
+        snap = router_client.fetch_dns()
+        state["router_cookie"] = router_client.cookie
+        prev_failures = state.get("router_failures", 0)
+        was_alerted = state.get("router_failure_alerted", False)
+        state["router_failures"] = 0
+        state["router_failure_alerted"] = False
+        save()
+        if prev_failures:
+            log.info("Router DNS check recovered after %d failure(s)", prev_failures)
+        if was_alerted:
+            log.info("Router monitoring recovered (failure alert flag cleared)")
+        return snap, None
+    except RouterBusy as exc:
+        err = str(exc)
+        log.info("Router check skipped: %s", err)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        log.warning("Router DNS check failed: %s", err)
+
+    state["router_cookie"] = router_client.cookie
+    failures = int(state.get("router_failures", 0)) + 1
+    state["router_failures"] = failures
+    threshold = int(router_cfg.get("failure_threshold", 3))
+    if failures >= threshold and not state.get("router_failure_alerted") and not maintenance_activity():
+        body = (
+            "Pi-hole Watch — router DNS monitor not working\n"
+            f"Host: {socket.gethostname()}\n"
+            f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+            f"Consecutive failures: {failures}\n"
+            f"Last error: {err}\n\n"
+            "The Pi-hole file monitor is unaffected. If the router firmware was "
+            "updated, the page layout may have changed and the parser needs an "
+            "update. You will not receive this warning again until it recovers."
+        )
+        if _try_send(config, "[ALERT] Router DNS monitor cannot read router", body):
+            state["router_failure_alerted"] = True
+    save()
+    return None, err
+
+
+def run_daemon(config):
+    state_path = config.get("state_file", DEFAULT_STATE)
+    poll_interval = float(config.get("poll_interval", 2))
+    debounce = float(config.get("debounce_seconds", 3))
+    hostname = socket.gethostname()
+    router_cfg = config.get("router", {})
+    router_enabled = bool(router_cfg.get("enabled", True))
+    router_interval = float(router_cfg.get("interval", 300))
+
+    state = load_state(state_path)
+
+    def save():
+        try:
+            save_state(state_path, state)
+        except Exception as exc:
+            log.error("Could not save state: %s", exc)
+
+    router_client = RouterClient(router_cfg, state.get("router_cookie", {})) if router_enabled else None
+
+    # Initial Pi-hole snapshot with a few retries.
+    initial = None
+    for attempt in range(5):
+        try:
+            initial = read_pihole_snapshot()
+            break
+        except Exception as exc:
+            log.warning("Initial Pi-hole snapshot failed (%d/5): %s", attempt + 1, exc)
+            time.sleep(2)
+    if initial is None:
+        log.error("Cannot take initial Pi-hole snapshot; will keep retrying")
+
+    if initial is not None and "base_pihole" not in state:
+        state["base_pihole"] = initial
+        log.info("Baseline Pi-hole snapshot saved (no email sent)")
+        save()
+    if "base_router" not in state:
+        state["base_router"] = None
+
+    router_current = state.get("base_router")
+    next_router = time.time()  # check immediately at startup
+    next_pihole = time.time()
+    flush_at = None
+    maintenance_active = False
+    maintenance_grace_until = 0.0
+
+    log.info("Daemon started (poll=%ss, debounce=%ss, router=%s, router_interval=%ss)",
+             poll_interval, debounce, "enabled" if router_enabled else "disabled", router_interval)
+
+    pihole_error_streak = 0
+    last_error_log = 0.0
+
+    while True:
+        now = time.time()
+
+        # 0. Suppress alerts during/after automatic updates (apt/dpkg/unattended-upgrades,
+        #    Pi-hole updater). Baseline is refreshed silently once activity ends.
+        maint_reason = maintenance_activity()
+        if maint_reason:
+            maintenance_grace_until = now + UPDATE_POST_GRACE
+            if not maintenance_active:
+                log.info("Update activity detected (%s); suppressing alerts", maint_reason)
+                maintenance_active = True
+                flush_at = None
+        elif maintenance_active and now >= maintenance_grace_until:
+            try:
+                fresh = read_pihole_snapshot()
+            except Exception as exc:
+                log.warning("Post-update baseline refresh failed, keeping suppression: %s", exc)
+            else:
+                old_blocking = (state.get("base_pihole") or {}).get("config", {}).get("dns.blocking.active")
+                new_blocking = fresh.get("config", {}).get("dns.blocking.active")
+                state["base_pihole"] = fresh
+                maintenance_active = False
+                log.info(
+                    "Update finished; Pi-hole baseline refreshed silently "
+                    "(blocking %s -> %s; no alert)",
+                    old_blocking, new_blocking,
+                )
+                save()
+                if (router_enabled and state.get("base_router") is not None
+                        and router_current is not None
+                        and router_current != state.get("base_router")
+                        and not state.get("pending_email")):
+                    flush_at = now + debounce
+
+        # 1. Retry pending email (persisted across restarts).
+        pending = state.get("pending_email")
+        if pending and now >= float(state.get("pending_next_try", 0)):
+            if _try_send(config, pending["subject"], pending["body"]):
+                state["base_pihole"] = pending["base_pihole"]
+                state["base_router"] = pending["base_router"]
+                state.pop("pending_email", None)
+                state.pop("pending_next_try", None)
+                log.info("Pending alert email sent: %s", pending["subject"])
+                save()
+                # Keep router_current as the newest fetched snapshot. If the router
+                # changed again while the previous email was queued, notify soon.
+                if (not maintenance_active
+                        and state.get("base_router") is not None
+                        and router_current is not None
+                        and router_current != state.get("base_router")
+                        and flush_at is None):
+                    flush_at = now + debounce
+            else:
+                state["pending_next_try"] = now + 60
+                save()
+
+        # 2. Periodic Pi-hole snapshot.
+        if not maintenance_active and now >= next_pihole:
+            next_pihole = now + poll_interval
+            try:
+                snap = read_pihole_snapshot()
+                if pihole_error_streak:
+                    log.info("Pi-hole snapshot recovered after %d error(s)", pihole_error_streak)
+                pihole_error_streak = 0
+                if state.get("pihole_error_alerted"):
+                    state["pihole_error_alerted"] = False
+                    save()
+                if snapshot_differs(state.get("base_pihole"), snap) and flush_at is None and not state.get("pending_email"):
+                    flush_at = now + debounce
+            except Exception as exc:
+                if gravity_update_running():
+                    # Gravity swaps gravity.db while rebuilding lists; reads can fail
+                    # briefly. Do not treat that as a monitor error or alert.
+                    if now - last_error_log > 60:
+                        log.info("Pi-hole snapshot temporarily unavailable during gravity update: %s", exc)
+                        last_error_log = now
+                else:
+                    pihole_error_streak += 1
+                    if now - last_error_log > 60:
+                        log.warning("Pi-hole snapshot error (%d): %s", pihole_error_streak, exc)
+                        last_error_log = now
+                    if pihole_error_streak >= 5 and not state.get("pihole_error_alerted") and not maintenance_activity():
+                        body = (
+                            "Pi-hole Watch — cannot read Pi-hole configuration\n"
+                            f"Host: {hostname}\n"
+                            f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+                            f"Error: {exc}\n\n"
+                            "The monitor could not read the Pi-hole configuration files for "
+                            f"{pihole_error_streak} consecutive checks. This may be a permission "
+                            "issue, a broken install, or a config format change after an update. "
+                            "You will not receive this warning again until it recovers."
+                        )
+                        if _try_send(config, "[ALERT] Cannot read Pi-hole configuration", body):
+                            state["pihole_error_alerted"] = True
+                            save()
+
+        # 3. Router check (own interval).
+        if router_enabled and router_client is not None and now >= next_router:
+            next_router = now + router_interval
+            rs, err = _router_check(config, state, save, router_client)
+            if rs is not None:
+                if state.get("base_router") is None:
+                    state["base_router"] = rs
+                    router_current = rs
+                    log.info("Baseline router snapshot saved: %s", rs)
+                    save()
+                else:
+                    router_current = rs
+                    if (router_current != state.get("base_router") and not maintenance_active
+                            and flush_at is None and not state.get("pending_email")):
+                        flush_at = now + debounce
+
+        # 4. Debounced settle + one email per change.
+        if not maintenance_active and flush_at is not None and now >= flush_at:
+            flush_at = None
+            if state.get("pending_email"):
+                continue
+            try:
+                settled_pihole = read_pihole_snapshot()
+            except Exception as exc:
+                log.warning("Settle snapshot failed, retrying later: %s", exc)
+                flush_at = now + 5
+                continue
+            base_pihole = state.get("base_pihole")
+            if base_pihole is None:
+                state["base_pihole"] = settled_pihole
+                save()
+                continue
+
+            if snapshot_differs(base_pihole, settled_pihole) or (
+                state.get("base_router") is not None
+                and router_current is not None
+                and state.get("base_router") != router_current
+            ):
+                report = _combine(
+                    base_pihole, state.get("base_router"),
+                    settled_pihole, router_current, hostname,
+                )
+                if report:
+                    subject, body = report
+                    if _try_send(config, subject, body):
+                        state["base_pihole"] = settled_pihole
+                        state["base_router"] = router_current
+                        log.info("Alert email sent: %s", subject)
+                        save()
+                    else:
+                        state["pending_email"] = {
+                            "subject": subject,
+                            "body": body,
+                            "base_pihole": settled_pihole,
+                            "base_router": router_current,
+                        }
+                        state["pending_next_try"] = time.time() + 60
+                        save()
+
+        time.sleep(0.5)
+
+
+def snapshot_differs(a, b):
+    return a != b
+
+
+# --------------------------------------------------------------------------
+# CLI helpers
+# --------------------------------------------------------------------------
+
+def overview_text(pihole, router):
+    cfg = pihole.get("config", {})
+    blocking = cfg.get("dns.blocking.active")
+    upstreams = cfg.get("dns.upstreams")
+    grav = pihole.get("gravity", {})
+    adlists = grav.get("adlist", [])
+    enabled_count = len([r for r in adlists if r.get("enabled")])
+    disabled_count = len([r for r in adlists if not r.get("enabled")])
+    lines = [
+        f"Pi-hole blocking: {'ENABLED' if blocking is True else ('DISABLED' if blocking is False else fmt_value(blocking))}",
+        f"DNS upstreams: {fmt_value(upstreams)}",
+        f"Allow/deny rules: {len(grav.get('domainlist', []))}",
+        f"Enabled blocklists: {enabled_count} (names withheld)",
+        f"Disabled blocklists: {disabled_count} (names withheld)",
+    ]
+    lines += [
+        f"Custom DNS entries: {len(pihole.get('custom_list', []))}",
+        f"FTL service: {pihole.get('ftl_state')}",
+    ]
+    if router is not None:
+        lines.append(
+            f"Router WAN DNS: {router.get('wan_dns_mode')} — "
+            f"{router.get('wan_dns1')} / {router.get('wan_dns2')}"
+        )
+        if router.get("wan_dns_mode_raw") == "0":
+            lines.append(
+                "WARNING: Router is using AUTOMATIC ISP DNS - devices using the router "
+                "bypass Pi-hole, so Pi-hole blocking is NOT working. "
+                f"Set the router's DNS servers to {get_local_ip() or 'this Raspberry Pi'} (Pi-hole)."
+            )
+    else:
+        lines.append("Router WAN DNS: unavailable")
+    return lines
+
+
+def cmd_test_email(config):
+    hostname = socket.gethostname()
+    pihole = read_pihole_snapshot()
+    router = None
+    router_err = None
+    rcfg = config.get("router", {})
+    if rcfg.get("enabled", True):
+        rc = RouterClient(rcfg)
+        try:
+            router = rc.fetch_dns()
+        except Exception as exc:
+            router_err = f"{type(exc).__name__}: {exc}"
+    lines = [
+        "Pi-hole Watch — test notification",
+        f"Host: {hostname}",
+        f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        "",
+        "This is a test email confirming that alerts can be delivered to this address.",
+        "",
+        "Current monitored state:",
+    ]
+    for ln in overview_text(pihole, router):
+        lines.append("  " + ln)
+    if router_err:
+        lines.append("")
+        lines.append("Router monitor error: " + router_err)
+    body = "\n".join(lines) + "\n"
+    send_email(config["email"], "[Pi-hole Watch] Test notification", body)
+    print(body)
+    return 0
+
+
+def cmd_mock_email(config):
+    """Send a clearly-labelled sample alert using simulated changes (no state touched)."""
+    hostname = socket.gethostname()
+    live = read_pihole_snapshot()
+    old = copy.deepcopy(live)
+    new = copy.deepcopy(live)
+    old.setdefault("config", {})["dns.blocking.active"] = True
+    new["config"]["dns.blocking.active"] = False
+
+    adlists = new.setdefault("gravity", {}).setdefault("adlist", [])
+    old_adlists = old.setdefault("gravity", {}).setdefault("adlist", [])
+    target = next((r for r in adlists if r.get("enabled")), None)
+    if target is None:
+        target = {
+            "address": "https://example.com/sample-ads-blocklist.txt",
+            "enabled": True, "type": 0, "comment": "sample list", "groups": [0],
+        }
+        adlists.append(target)
+        old_adlists.append(copy.deepcopy(target))
+    target["enabled"] = False
+    for row in old_adlists:
+        if row.get("address") == target.get("address"):
+            row["enabled"] = True
+
+    state = load_state(config.get("state_file", DEFAULT_STATE))
+    router = state.get("base_router")
+    if router is None:
+        router = {
+            "wan_dns_mode": "automatic (ISP DNS)",
+            "wan_dns_mode_raw": "0",
+            "wan_dns1": "75.75.75.75",
+            "wan_dns2": "75.75.76.76",
+        }
+    report = compose_report(
+        old, new, copy.deepcopy(router), copy.deepcopy(router),
+        hostname, datetime.now().astimezone(),
+    )
+    if not report:
+        raise RuntimeError("mock report produced no changes")
+    _, body = report
+    subject = f"[SAMPLE ALERT] Ad blocking turned OFF | Blocklist turned OFF (demo, {hostname})"
+    banner = (
+        "*** SAMPLE / MOCK ALERT — DEMO ONLY ***\n"
+        "This is an example of what a real Pi-hole alert email looks like.\n"
+        "NO real changes were made to your Pi-hole or router.\n"
+        "For this demo we pretend ad blocking was turned OFF and one blocklist was turned OFF.\n"
+        "***************************************************************\n\n"
+    )
+    body = banner + body
+    send_email(config["email"], subject, body)
+    print(subject)
+    print(body)
+    return 0
+
+
+def cmd_check_router(config):
+    rcfg = config.get("router", {})
+    rc = RouterClient(rcfg)
+    snap = rc.fetch_dns()
+    print(json.dumps(snap, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_snapshot(config, include_router=False):
+    pihole = read_pihole_snapshot()
+    out = {"pihole": pihole}
+    if include_router and config.get("router", {}).get("enabled", True):
+        rc = RouterClient(config["router"])
+        out["router"] = rc.fetch_dns()
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pi-hole + router DNS watchdog")
+    ap.add_argument("--test-email", action="store_true", help="send a test email and exit")
+    ap.add_argument("--mock-email", action="store_true", help="send a sample alert email (demo only)")
+    ap.add_argument("--check-router", action="store_true", help="read router DNS settings and exit")
+    ap.add_argument("--snapshot", action="store_true", help="print current snapshot and exit")
+    args = ap.parse_args()
+
+    config = load_config()
+    setup_logging(config.get("log_file", DEFAULT_LOG))
+
+    if args.test_email:
+        return cmd_test_email(config)
+    if args.mock_email:
+        return cmd_mock_email(config)
+    if args.check_router:
+        return cmd_check_router(config)
+    if args.snapshot:
+        return cmd_snapshot(config, include_router=False)
+
+    try:
+        run_daemon(config)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

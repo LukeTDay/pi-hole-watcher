@@ -1,0 +1,24 @@
+# Local secrets and real configuration
+config.json
+config.local.json
+*.secret
+*.key
+*.pem
+.env
+
+# Runtime state and logs
+state.json
+*.log
+*.pid
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+.venv/

@@ -1,0 +1,20 @@
+[Unit]
+Description=Pi-hole and router DNS change monitor
+Documentation=file:///opt/pihole-watch/README.md
+After=network-online.target pihole-FTL.service
+Wants=network-online.target
+# Never give up restarting after repeated crashes/failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /opt/pihole-watch/watch.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

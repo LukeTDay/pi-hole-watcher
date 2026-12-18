@@ -1,0 +1,24 @@
+{
+  "email": {
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 587,
+    "smtp_ssl": false,
+    "username": "your-sender@gmail.com",
+    "password": "REPLACE_WITH_GMAIL_APP_PASSWORD",
+    "from": "your-sender@gmail.com",
+    "to": ["recipient@example.com"],
+    "timeout": 25
+  },
+  "router": {
+    "enabled": true,
+    "url": "https://192.168.1.1",
+    "username": "admin",
+    "password": "REPLACE_WITH_ROUTER_ADMIN_PASSWORD",
+    "interval": 300,
+    "failure_threshold": 3
+  },
+  "poll_interval": 2,
+  "debounce_seconds": 3,
+  "state_file": "/var/lib/pihole-watch/state.json",
+  "log_file": "/var/log/pihole-watch.log"
+}
