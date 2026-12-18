@@ -63,7 +63,7 @@ Body sections:
 1. **Banner / severity** — `PI-HOLE SECURITY ALERT`, `Severity: HIGH` (or `NOTICE`)
 2. **Quick status** — `Ad blocking: ON/OFF` and current router DNS mode/servers
 3. **Automatic DNS warning** — shown whenever the router reports `automatic (ISP DNS)`:
-   - `!! IMPORTANT: PI-HOLE BLOCKING IS NOT WORKING !!`
+   - `WARNING: PI-HOLE BLOCKING IS NOT WORKING`
    - explains that devices using the router go to the ISP's DNS instead of Pi-hole
    - gives the fix: point the router's DNS servers at Pi-hole's IP
 4. **WHAT KIND OF CHANGE HAPPENED** — plain-English change bullets

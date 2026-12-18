@@ -1044,15 +1044,11 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
     # ---- Body ----
     lines = []
     if high_severity:
-        lines.append("############################################################")
-        lines.append("#                                                          #")
-        lines.append("#          !!!  PI-HOLE SECURITY ALERT  !!!                #")
-        lines.append("#                                                          #")
-        lines.append("############################################################")
+        lines.append("PI-HOLE SECURITY ALERT")
+        lines.append("======================")
     else:
-        lines.append("------------------------------------------------------------")
-        lines.append("                    PI-HOLE WATCH NOTICE                    ")
-        lines.append("------------------------------------------------------------")
+        lines.append("PI-HOLE WATCH NOTICE")
+        lines.append("====================")
     lines.append(f"Severity: {severity}")
     lines.append(f"Host: {hostname}")
     lines.append(f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}")
@@ -1067,9 +1063,8 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         lines.append(router_line)
     if router_auto:
         lines.append("")
-        lines.append("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
-        lines.append("!!  IMPORTANT: PI-HOLE BLOCKING IS NOT WORKING           !!")
-        lines.append("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+        lines.append("WARNING: PI-HOLE BLOCKING IS NOT WORKING")
+        lines.append("-----------------------------------------")
         lines.append("Your router is using AUTOMATIC (ISP) DNS:")
         lines.append(f"  DNS servers: {new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}")
         lines.append("Devices that use the router for DNS send their DNS requests to your ISP")
