@@ -15,6 +15,7 @@ Sends one overview email per state change. No repeats while unchanged.
 import argparse
 import base64
 import copy
+import html as html_lib
 import json
 import logging
 import os
@@ -1114,6 +1115,153 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
 # Email
 # --------------------------------------------------------------------------
 
+def _html_wrap(text):
+    return html_lib.escape(str(text)).replace("\n", "<br>")
+
+
+def render_html(body):
+    """Render the plain-text alert body as a clean, inline-styled HTML email."""
+    esc = html_lib.escape
+    blocks = [b for b in body.strip().split("\n\n") if b.strip()]
+    out = [
+        '<div style="font-family: Arial, Helvetica, sans-serif; font-size: 15px; '
+        'line-height: 1.5; color: #1f2937; max-width: 640px; margin: 0 auto;">'
+    ]
+    if not blocks:
+        out.append('<div style="white-space: pre-wrap;">' + esc(body) + "</div></div>")
+        return "\n".join(out)
+
+    # First block: banner + status lines.
+    first = blocks.pop(0).splitlines()
+    title = first[0].strip()
+    is_alert = "ALERT" in title.upper()
+    banner_bg = "#b91c1c" if is_alert else "#1d4ed8"
+    out.append(
+        f'<div style="background:{banner_bg};color:#ffffff;padding:16px 18px;'
+        'border-radius:8px;margin-bottom:14px;">'
+        f'<div style="font-size:20px;font-weight:bold;letter-spacing:.3px;">{esc(title)}</div>'
+        "</div>"
+    )
+    status_rows = []
+    for raw in first[1:]:
+        line = raw.strip()
+        if not line or set(line) <= {"=", "-"}:
+            continue
+        if ":" in line:
+            key, val = line.split(":", 1)
+            key_s = key.strip()
+            val_s = val.strip()
+            val_color = "#1f2937"
+            if key_s.lower() == "ad blocking":
+                val_color = "#15803d" if val_s.upper().startswith("ON") else "#b91c1c"
+            elif key_s.lower() == "router dns" and "WARNING" in val_s.upper():
+                val_color = "#b91c1c"
+            status_rows.append(
+                '<div style="padding:7px 0;border-bottom:1px solid #e2e8f0;">'
+                f'<div style="font-size:11px;letter-spacing:.5px;text-transform:uppercase;color:#64748b;">{esc(key_s)}</div>'
+                f'<div style="font-weight:600;color:{val_color};word-break:break-word;">{esc(val_s)}</div>'
+                "</div>"
+            )
+        else:
+            status_rows.append(
+                f'<div style="padding:4px 0;color:#334155;">{esc(line)}</div>'
+            )
+    if status_rows:
+        out.append(
+            '<div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;'
+            'padding:10px 14px;margin-bottom:16px;">' + "".join(status_rows) + "</div>"
+        )
+
+    for block in blocks:
+        lines = block.splitlines()
+        head = lines[0].strip()
+        rest = lines[1:]
+        head_upper = head.upper()
+
+        # Warning / emphasized callout (title followed by dashed underline).
+        is_dashed_heading = bool(rest) and rest[0].strip() and set(rest[0].strip()) <= {"-"}
+        if head_upper.startswith("WARNING:") or is_dashed_heading:
+            content = rest[1:] if is_dashed_heading else rest
+            out.append(
+                '<div style="background:#fef2f2;border-left:4px solid #dc2626;'
+                'border-radius:4px;padding:12px 14px;margin:16px 0;">'
+                f'<div style="font-weight:bold;color:#991b1b;margin-bottom:6px;">{esc(head)}</div>'
+            )
+            for line in content:
+                if not line.strip():
+                    continue
+                if line.startswith(" "):
+                    out.append(f'<div style="color:#7f1d1d;margin:2px 0 2px 10px;">{esc(line.strip())}</div>')
+                else:
+                    out.append(f'<div style="color:#7f1d1d;margin:4px 0;">{esc(line)}</div>')
+            out.append("</div>")
+            continue
+
+        if head_upper.startswith("ACTION:"):
+            out.append(
+                '<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;'
+                'padding:10px 12px;margin:16px 0 4px;font-size:13px;color:#475569;">'
+                f"{_html_wrap(block)}</div>"
+            )
+            continue
+
+        if head_upper in ("WHAT KIND OF CHANGE HAPPENED", "WHAT THIS MEANS") or head_upper.startswith("CURRENT BLOCKLISTS"):
+            out.append(
+                '<h2 style="font-size:13px;letter-spacing:.6px;text-transform:uppercase;'
+                'color:#475569;margin:22px 0 8px;">' + esc(head) + "</h2>"
+            )
+            if head_upper.startswith("CURRENT BLOCKLISTS"):
+                for line in rest:
+                    if line.strip():
+                        out.append(
+                            '<div style="margin:4px 0;color:#334155;font-size:13px;">'
+                            + esc(line.strip()) + "</div>"
+                        )
+                continue
+            items = []
+            notes = []
+            for line in rest:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if stripped[:1] in ("!", "*") and len(stripped) > 1:
+                    items.append(stripped[1:].strip())
+                else:
+                    notes.append(stripped)
+            if items:
+                out.append('<ul style="margin:6px 0 0;padding-left:20px;">')
+                for item in items:
+                    out.append(f'<li style="margin:5px 0;color:#1f2937;">{esc(item)}</li>')
+                out.append("</ul>")
+            for note in notes:
+                out.append(f'<div style="margin:5px 0;color:#334155;">{esc(note)}</div>')
+            continue
+
+        if head_upper.startswith("TECHNICAL DETAILS"):
+            out.append(
+                '<h2 style="font-size:13px;letter-spacing:.6px;text-transform:uppercase;'
+                'color:#475569;margin:22px 0 8px;">' + esc(head) + "</h2>"
+            )
+            tech = "\n".join(rest).strip("\n")
+            if tech:
+                out.append(
+                    '<pre style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;'
+                    'padding:10px 12px;font-family:Consolas,Menlo,monospace;font-size:12px;'
+                    'white-space:pre-wrap;word-break:break-word;color:#334155;margin:0;">'
+                    + esc(tech) + "</pre>"
+                )
+            continue
+
+        # Plain block (e.g. error notification bodies).
+        out.append(
+            '<div style="margin:12px 0;white-space:pre-wrap;color:#334155;">'
+            + esc(block) + "</div>"
+        )
+
+    out.append("</div>")
+    return "\n".join(out)
+
+
 def send_email(email_cfg, subject, body):
     recipients = email_cfg["to"]
     if isinstance(recipients, str):
@@ -1125,6 +1273,10 @@ def send_email(email_cfg, subject, body):
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid()
     msg.set_content(body)
+    try:
+        msg.add_alternative(render_html(body), subtype="html")
+    except Exception as exc:
+        log.warning("Could not build HTML email body; sending plain text only: %s", exc)
 
     host = email_cfg.get("smtp_host", "smtp.gmail.com")
     port = int(email_cfg.get("smtp_port", 587))
