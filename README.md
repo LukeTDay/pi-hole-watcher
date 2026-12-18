@@ -210,6 +210,36 @@ sudo python3 /opt/pihole-watch/watch.py --snapshot       # print current Pi-hole
 - Router firmware updates can change the page layout; adapt `RouterClient` /
   `parse_router_dns` in `watch.py` if the fields move.
 
+## Running directly from a git checkout on the Pi
+
+To keep the running service tied to this GitHub repository (so edits can be made,
+committed and pushed from the Pi itself), clone the repo on the Pi and point the
+runtime paths at the checkout:
+
+```bash
+sudo git clone https://github.com/LukeTDay/pi-hole-watcher.git /opt/pi-hole-watcher
+sudo chown -R "$USER:$USER" /opt/pi-hole-watcher
+sudo ln -sf /opt/pi-hole-watcher/watch.py /opt/pihole-watch/watch.py
+sudo ln -sf /opt/pi-hole-watcher/README.md /opt/pihole-watch/README.md
+git -C /opt/pi-hole-watcher config user.name "Your Name"
+git -C /opt/pi-hole-watcher config user.email "you@example.com"
+sudo systemctl restart pihole-watch
+```
+
+Keep real configuration in `/etc/pihole-watch/config.json` (outside the repo; it is
+git-ignored). After editing files in `/opt/pi-hole-watcher`:
+
+```bash
+cd /opt/pi-hole-watcher
+git add <changed-files>
+git commit -m "describe the change"
+git push origin main
+sudo systemctl restart pihole-watch
+```
+
+To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` then
+`sudo systemctl restart pihole-watch`.
+
 ## Repository files
 
 | Path | Purpose |
