@@ -1299,8 +1299,13 @@ def _router_check(config, state, save, router_client):
             log.info("Router monitoring recovered (failure alert flag cleared)")
         return snap, None
     except RouterBusy as exc:
+        # Another admin session is logged into the router UI. This is normal and
+        # must not count toward the failure-alert threshold.
         err = str(exc)
         log.info("Router check skipped: %s", err)
+        state["router_cookie"] = router_client.cookie
+        save()
+        return None, err
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
         log.warning("Router DNS check failed: %s", err)

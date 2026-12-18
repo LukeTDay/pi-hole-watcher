@@ -203,7 +203,8 @@ sudo python3 /opt/pihole-watch/watch.py --snapshot       # print current Pi-hole
 - The monitor logs into the router's web UI read-only (self-signed HTTPS accepted)
   and reads the WAN DNS mode and DNS server addresses from `BAS_ether.htm`.
 - If another admin session is logged in, it skips that check and retries on the next
-  5-minute cycle instead of kicking the session.
+  5-minute cycle instead of kicking the session. Busy-session skips do not count
+  toward the failure alert threshold.
 - If the router cannot be read for 3 consecutive checks (~15 min), it sends one
   `[ALERT] Router DNS monitor cannot read router` email and stays quiet until it
   recovers.
