@@ -122,6 +122,7 @@ def setup_logging(log_path=None):
         try:
             os.makedirs(os.path.dirname(log_path), exist_ok=True)
             handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+            os.chmod(log_path, 0o600)
         except OSError:
             pass
     logging.basicConfig(
@@ -206,11 +207,16 @@ def ftl_service_state():
     try:
         p = subprocess.run(
             ["systemctl", "is-active", "pihole-FTL"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=10,
         )
-        value = (p.stdout or p.stderr or "unknown").strip().splitlines()[0]
+        out = (p.stdout or p.stderr or "").strip()
+        value = out.splitlines()[0] if out else "unknown"
+    except subprocess.TimeoutExpired:
+        log.warning("systemctl is-active pihole-FTL timed out; keeping previous state")
+        value = _ftl_cache["value"] if _ftl_cache["value"] is not None else "unknown"
     except Exception as exc:
-        value = f"unknown ({exc})"
+        log.warning("systemctl is-active pihole-FTL failed (%s); keeping previous state", exc)
+        value = _ftl_cache["value"] if _ftl_cache["value"] is not None else "unknown"
     _ftl_cache["ts"] = now
     _ftl_cache["value"] = value
     return value
@@ -952,7 +958,7 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
     # ---- FTL service state ----
     old_ftl = old_pihole.get("ftl_state", "unknown")
     new_ftl = new_pihole.get("ftl_state", "unknown")
-    if old_ftl != new_ftl:
+    if old_ftl != new_ftl and "unknown" not in (old_ftl, new_ftl):
         pihole_changed = True
         sections.append(("Pi-hole FTL service", [f"state: {old_ftl} -> {new_ftl}"]))
         if new_ftl != "active":
@@ -995,7 +1001,7 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         blocking_new is False
         or allow_relevant
         or router_changed
-        or new_ftl != "active"
+        or (new_ftl != "active" and new_ftl != "unknown")
         or router_auto
     )
     human_types, human_meanings = humanize_highlights(highlights, pihole_changed, router_changed, new_router)
@@ -1005,19 +1011,28 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
             "for DNS bypass Pi-hole. Pi-hole blocking is NOT working until the router's DNS "
             f"server is set to Pi-hole ({pihole_ip}).")
     parts = []
+    pihole_subject_added = False
     if router_auto:
         parts.append("Router DNS automatic - Pi-hole NOT blocking")
     if blocking_old is True and blocking_new is False:
         parts.append("Ad blocking turned OFF")
+        pihole_subject_added = True
     elif blocking_old is False and blocking_new is True:
         parts.append("Ad blocking turned back ON")
+        pihole_subject_added = True
     if allow_relevant and blocking_new is not False:
         if any("ALLOWED" in t for t in human_types):
             parts.append("Website allowed through ad blocking")
         else:
             parts.append("Settings changed to allow content")
-    elif pihole_changed and not parts:
-        parts.append("Pi-hole settings changed")
+        pihole_subject_added = True
+    if pihole_changed and not pihole_subject_added:
+        if new_ftl != "active" and new_ftl != "unknown":
+            parts.append("Pi-hole service not running")
+        elif old_ftl != "unknown" and new_ftl == "active":
+            parts.append("Pi-hole service restored")
+        else:
+            parts.append("Pi-hole settings changed")
     if router_changed:
         parts.append("Router DNS changed")
     if not parts:
@@ -1516,6 +1531,12 @@ def run_daemon(config):
                         }
                         state["pending_next_try"] = time.time() + 60
                         save()
+                else:
+                    # Only non-alerting differences (e.g. transient unknown FTL state):
+                    # refresh the baseline silently so we do not loop on them.
+                    state["base_pihole"] = settled_pihole
+                    state["base_router"] = router_current
+                    save()
 
         time.sleep(0.5)
 
