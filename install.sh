@@ -51,6 +51,8 @@ fi
 install -m 644 -o root -g root "${REPO_DIR}/pihole-watch.service" /etc/systemd/system/pihole-watch.service
 install -m 644 -o root -g root "${REPO_DIR}/pihole-watch-guard.service" /etc/systemd/system/pihole-watch-guard.service
 install -m 644 -o root -g root "${REPO_DIR}/pihole-watch-guard.timer" /etc/systemd/system/pihole-watch-guard.timer
+install -d -m 755 -o root -g root /etc/polkit-1/rules.d
+install -m 644 -o root -g root "${REPO_DIR}/50-deny-pihole-dev-network.rules" /etc/polkit-1/rules.d/50-deny-pihole-dev-network.rules
 
 python3 -m py_compile /opt/pihole-watch/watch.py /usr/local/lib/pihole-watch/guard.py
 rm -rf /opt/pihole-watch/__pycache__ /usr/local/lib/pihole-watch/__pycache__

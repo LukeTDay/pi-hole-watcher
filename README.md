@@ -35,6 +35,12 @@ The daemon itself (root) sends the email and performs the action. The pause/resu
 request is rejected if its email cannot be delivered. Suspension/restart are
 rejected if the daemon is not running (nothing processes the request).
 
+Before accepting `--suspend` or `--restart` while not already paused, the daemon
+runs an immediate integrity check, so a quick edit followed by a request cannot
+outrun the 2-second poll and hide a change. Control requests are read safely as
+regular files (no symlinks/FIFOs, 16 KiB max), and non-root request files use their
+filesystem owner as the audit name rather than a spoofable JSON field.
+
 `--restart` sends a `[NOTICE] Watchdog restarting ...` email to the stored account
 and then exits with failure status so systemd (`Restart=on-failure`) relaunches the
 service with the updated code. It also pauses monitoring around the restart
@@ -431,6 +437,7 @@ To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` t
 | `guard.py` | Independent stop-watchdog (installed to `/usr/local/lib/pihole-watch/guard.py`) |
 | `pihole-watch.service` | systemd unit |
 | `pihole-watch-guard.service` / `pihole-watch-guard.timer` | independent stop-watchdog units |
+| `50-deny-pihole-dev-network.rules` | polkit rule denying NetworkManager changes for `normaluser`/`pihole-dev` |
 | `config.example.json` | Sanitized configuration template |
 | `install.sh` | Installer/updater |
 | `README.md` | This document |
@@ -448,6 +455,11 @@ To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` t
 - Anyone in `pihole-dev` can write repo files and request `--restart`, which makes
   the edited code run as root on restart. Treat `pihole-dev` membership as trusted
   code-editor access; for untrusted editors keep repo and restart access root-only.
+- `normaluser` is not in `sudo`/`netdev`, cannot write `/etc/NetworkManager`,
+  `/etc/netplan`, `/etc/wpa_supplicant`, `/run/wpa_supplicant`, or `/dev/rfkill`,
+  and is explicitly denied all `org.freedesktop.NetworkManager.*` polkit actions by
+  `50-deny-pihole-dev-network.rules`, so it cannot disable Wi-Fi/network to queue
+  and suppress alert emails.
 - Important limits: an attacker with root can stop/disable both services, alter
   `integrity.json`/`state.json`, edit code to remove checks, or block SMTP; an
   edit+revert between ~2s integrity polls (without restart) can be missed; direct

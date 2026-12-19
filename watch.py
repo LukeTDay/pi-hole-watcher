@@ -23,12 +23,15 @@ import logging
 import os
 import random
 import re
+import shutil
 import smtplib
 import socket
 import sqlite3
 import ssl
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -38,6 +41,10 @@ from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
+try:
+    import pwd
+except ImportError:  # pragma: no cover - non-POSIX test environment
+    pwd = None
 
 CONFIG_PATH = "/etc/pihole-watch/config.json"
 PIHOLE_DIR = Path("/etc/pihole")
@@ -462,18 +469,75 @@ def _ensure_integrity(config, state, save):
     return integrity
 
 
+MAX_CONTROL_REQUEST_BYTES = 16384
+
+
 def _write_control_request(path, payload):
     p = Path(path)
     if not p.parent.exists():
         p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = str(p) + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    fd, tmp = tempfile.mkstemp(prefix="." + p.name + ".", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_control_request(path):
+    """Read a control request safely from a group-writable directory."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("request is not a regular file")
+        if st.st_size > MAX_CONTROL_REQUEST_BYTES:
+            raise ValueError("request file is too large")
+        chunks = []
+        total = 0
+        while total <= MAX_CONTROL_REQUEST_BYTES:
+            chunk = os.read(fd, MAX_CONTROL_REQUEST_BYTES - total + 1)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_CONTROL_REQUEST_BYTES:
+            raise ValueError("request file is too large")
+    finally:
+        os.close(fd)
+    data = json.loads(b"".join(chunks).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("request JSON must be an object")
+    return data, st
+
+
+def _request_actor(st, claimed):
+    """Use the request file owner for non-root callers so audit names cannot be spoofed."""
+    try:
+        if st is not None and getattr(st, "st_uid", 0) != 0:
+            if pwd is not None:
+                try:
+                    return pwd.getpwuid(st.st_uid).pw_name[:80]
+                except KeyError:
+                    pass
+            return f"uid:{st.st_uid}"
+    except Exception:
+        pass
+    name = str(claimed or "unknown").replace("\r", " ").replace("\n", " ").strip()[:80]
+    return name or "unknown"
 
 
 def suspend_monitoring(reason, seconds, requested_by=None):
@@ -592,44 +656,72 @@ def _stored_email_settings(integrity, config):
     return email_cfg
 
 
+def _reject_request_file(path):
+    try:
+        if path.is_symlink() or not path.is_dir():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+    except OSError:
+        pass
+
+
+def _verify_integrity_before_pause(integrity, action):
+    """Detect edits made immediately before a suspend/restart request.
+
+    Without this, a quick edit followed by --suspend/--restart could beat the
+    2-second integrity poll and be silently authorized at resume.
+    """
+    if integrity is None:
+        log.error("%s rejected: integrity baseline is unavailable", action)
+        return False
+    try:
+        if not check_integrity(integrity):
+            log.error("%s rejected: integrity alert could not be delivered", action)
+            return False
+    except Exception as exc:
+        log.error("%s rejected: integrity check failed: %s", action, exc)
+        return False
+    return True
+
+
 def _process_suspend_request(config, state, integrity, save):
     path = Path(SUSPEND_REQUEST_PATH)
     if not path.exists():
         return False
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            req = json.load(f)
+        req, st = _read_control_request(path)
     except Exception as exc:
         log.warning("Discarding unreadable suspension request: %s", exc)
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    reason = str(req.get("reason", "")).strip()
+    reason = str(req.get("reason", "")).strip()[:500]
     try:
         seconds = int(req.get("seconds", 0))
     except (TypeError, ValueError):
         seconds = 0
     if not reason or seconds < 1 or seconds > MAX_SUSPEND_SECONDS:
         log.warning("Rejected invalid suspension request")
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    requested_by = str(req.get("requested_by") or "unknown")
+    requested_by = _request_actor(st, req.get("requested_by"))
     now_ts = time.time()
+    old_until = float(state.get("suspended_until", 0) or 0)
+    if old_until <= now_ts and not _verify_integrity_before_pause(integrity, "Suspension request"):
+        _reject_request_file(path)
+        return False
+    expires = max(old_until, now_ts + seconds)
+    actual_seconds = max(1, int(round(expires - now_ts)))
     hostname = socket.gethostname()
     now = datetime.now().astimezone()
-    resume_dt = datetime.fromtimestamp(now_ts + seconds).astimezone()
+    resume_dt = datetime.fromtimestamp(expires).astimezone()
     body = (
         "WATCHDOG MONITORING PAUSED\n"
         "==========================\n"
         f"Host: {hostname}\n"
         f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
         f"Requested by: {requested_by}\n"
-        f"Duration: {seconds} seconds\n"
+        f"Duration: {actual_seconds} seconds\n"
         f"Resumes: {resume_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
         f"Reason: {reason}\n\n"
         "WHAT THIS MEANS\n"
@@ -645,23 +737,15 @@ def _process_suspend_request(config, state, integrity, save):
     except Exception as exc:
         log.error("Suspension request rejected; could not email stored account: %s: %s",
                   type(exc).__name__, exc)
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    old_until = float(state.get("suspended_until", 0) or 0)
-    expires = max(old_until, now_ts + seconds)
     state["suspended_until"] = expires
     state["suspend_reason"] = reason
     state["suspend_requested_by"] = requested_by
     state["suspend_requested_at"] = now_ts
     save()
-    try:
-        path.unlink()
-    except OSError:
-        pass
-    log.info("Monitoring suspended for %d seconds by %s; reason: %s", seconds, requested_by, reason)
+    _reject_request_file(path)
+    log.info("Monitoring suspended for %d seconds by %s; reason: %s", actual_seconds, requested_by, reason)
     return True
 
 
@@ -670,33 +754,32 @@ def _process_restart_request(config, state, integrity, save):
     if not path.exists():
         return False
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            req = json.load(f)
+        req, st = _read_control_request(path)
     except Exception as exc:
         log.warning("Discarding unreadable restart request: %s", exc)
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    reason = str(req.get("reason", "")).strip() or "restart requested"
+    reason = str(req.get("reason", "")).strip()[:500] or "restart requested"
     try:
         seconds = int(req.get("seconds", 60))
     except (TypeError, ValueError):
         seconds = 60
     if seconds < 1 or seconds > MAX_SUSPEND_SECONDS:
         log.warning("Rejected invalid restart request duration")
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    requested_by = str(req.get("requested_by") or "unknown")
+    requested_by = _request_actor(st, req.get("requested_by"))
     now_ts = time.time()
+    old_until = float(state.get("suspended_until", 0) or 0)
+    if old_until <= now_ts and not _verify_integrity_before_pause(integrity, "Restart request"):
+        _reject_request_file(path)
+        return False
     pause_seconds = max(seconds, RESTART_MIN_PAUSE_SECONDS)
+    expires = max(old_until, now_ts + pause_seconds)
+    actual_seconds = max(1, int(round(expires - now_ts)))
     hostname = socket.gethostname()
     now = datetime.now().astimezone()
-    resume_dt = datetime.fromtimestamp(now_ts + pause_seconds).astimezone()
+    resume_dt = datetime.fromtimestamp(expires).astimezone()
     body = (
         "WATCHDOG RESTARTING\n"
         "===================\n"
@@ -704,7 +787,7 @@ def _process_restart_request(config, state, integrity, save):
         f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
         f"Requested by: {requested_by}\n"
         f"Reason: {reason}\n"
-        f"Pause duration: {pause_seconds} seconds\n"
+        f"Pause duration: {actual_seconds} seconds\n"
         f"Resumes: {resume_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n\n"
         "WHAT THIS MEANS\n"
         "  * The watchdog is restarting now to apply the new changes.\n"
@@ -720,24 +803,16 @@ def _process_restart_request(config, state, integrity, save):
     except Exception as exc:
         log.error("Restart request rejected; could not email stored account: %s: %s",
                   type(exc).__name__, exc)
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
 
-    old_until = float(state.get("suspended_until", 0) or 0)
-    expires = max(old_until, now_ts + pause_seconds)
     state["suspended_until"] = expires
     state["suspend_reason"] = reason
     state["suspend_requested_by"] = requested_by
     state["suspend_requested_at"] = now_ts
     state["restart_authorized_until"] = now_ts + RESTART_GRACE_SECONDS
     save()
-    try:
-        path.unlink()
-    except OSError:
-        pass
+    _reject_request_file(path)
     log.warning("Watchdog restart requested by %s (email sent); reason: %s; exiting for restart",
                 requested_by, reason)
     return True
@@ -748,24 +823,17 @@ def _process_close_request(config, state, integrity, save):
     if not path.exists():
         return False
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            req = json.load(f)
+        req, st = _read_control_request(path)
     except Exception as exc:
         log.warning("Discarding unreadable close request: %s", exc)
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    reason = str(req.get("reason", "")).strip()
+    reason = str(req.get("reason", "")).strip()[:500]
     if not reason:
         log.warning("Rejected close request with no reason")
-        try:
-            path.unlink()
-        except OSError:
-            pass
+        _reject_request_file(path)
         return False
-    requested_by = str(req.get("requested_by") or "unknown")
+    requested_by = _request_actor(st, req.get("requested_by"))
     now_ts = time.time()
     hostname = socket.gethostname()
     now = datetime.now().astimezone()
@@ -2606,19 +2674,7 @@ def run_daemon(config):
     while True:
         now = time.time()
 
-        # Control requests are honored even while suspended or during maintenance.
-        if _process_close_request(config, state, integrity, save):
-            log.info("Watchdog closed; exiting cleanly")
-            return
-        if _process_restart_request(config, state, integrity, save):
-            log.info("Watchdog restart requested; exiting for systemd restart")
-            return "restart"
-        _process_suspend_request(config, state, integrity, save)
-
         suspended_until = float(state.get("suspended_until", 0) or 0)
-        if suspended_until and now < suspended_until:
-            time.sleep(0.5)
-            continue
         if suspended_until and now >= suspended_until:
             suspend_reason = state.get("suspend_reason", "")
             log.info("Monitoring suspension ended; refreshing baselines silently")
@@ -2657,6 +2713,20 @@ def run_daemon(config):
             next_pihole = now
             next_integrity = now
             save()
+            continue
+
+        # Control requests are honored even while suspended or during maintenance.
+        if _process_close_request(config, state, integrity, save):
+            log.info("Watchdog closed; exiting cleanly")
+            return
+        if _process_restart_request(config, state, integrity, save):
+            log.info("Watchdog restart requested; exiting for systemd restart")
+            return "restart"
+        _process_suspend_request(config, state, integrity, save)
+
+        suspended_until = float(state.get("suspended_until", 0) or 0)
+        if suspended_until and now < suspended_until:
+            time.sleep(0.5)
             continue
 
         # Self-integrity: detect protected file/config/blocklist changes.
