@@ -168,8 +168,10 @@ The installer creates:
   rejected. See https://myaccount.google.com/apppasswords. Any other SMTP provider
   works too by changing `smtp_host`/`smtp_port`/`smtp_ssl`.
 - **Router:** router monitoring is read-only against the NETGEAR Nighthawk web UI
-  (`BAS_ether.htm`) and does not kick other admin sessions. Set `"enabled": false`
-  if you don't want router monitoring or use a different router.
+  (`BAS_ether.htm`), logs out after every check, and after `failure_threshold` (default
+  3) consecutive busy/failed checks forces a takeover of the router admin session
+  to read DNS settings, then logs out immediately with no failure email. Set
+  `"enabled": false` if you don't want router monitoring or use a different router.
 - Keep `/etc/pihole-watch/config.json` mode `600 root:root`; it holds credentials.
 
 After changing config, restart: `sudo systemctl restart pihole-watch`.
@@ -200,16 +202,21 @@ sudo python3 /opt/pihole-watch/watch.py --snapshot       # print current Pi-hole
 
 ## Router DNS monitoring notes
 
-- The monitor logs into the router's web UI read-only (self-signed HTTPS accepted)
-  and reads the WAN DNS mode and DNS server addresses from `BAS_ether.htm`.
-- If another admin session is logged in, it skips that check and retries on the next
-  5-minute cycle instead of kicking the session. Busy-session skips do not count
-  toward the failure alert threshold.
-- If the router cannot be read for 3 consecutive checks (~15 min), it sends one
-  `[ALERT] Router DNS monitor cannot read router` email and stays quiet until it
-  recovers.
+- Each check logs into the router's web UI read-only (self-signed HTTPS accepted),
+  reads the WAN DNS mode and DNS server addresses from `BAS_ether.htm`, and
+  **immediately logs out** (`LGO_logout.htm`) so the monitor never holds the router's
+  single-admin slot.
+- If a check fails — including when another admin session is logged in (busy) —
+  the failure is logged and retried on the next 5-minute cycle; **no failure email
+  is sent**.
+- After `failure_threshold` consecutive failures (default 3, ~15 min), the monitor
+  follows the router's multi-login takeover path (`change_user.html`), which kicks
+  the currently logged-in admin off the router, reads the DNS settings, and logs
+  out immediately. **No email is sent for the takeover/failure itself.** If the
+  router DNS settings actually changed, the normal change alert still applies.
 - Router firmware updates can change the page layout; adapt `RouterClient` /
-  `parse_router_dns` in `watch.py` if the fields move.
+  `parse_router_dns` / the takeover flow in `watch.py` if the fields or endpoints
+  move.
 
 ## Running directly from a git checkout on the Pi
 

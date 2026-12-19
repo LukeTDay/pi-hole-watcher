@@ -429,11 +429,44 @@ class RouterClient:
         )
         result = body.strip()
         if result == "3":
-            raise RouterBusy("another admin session is logged in; not taking it over")
+            raise RouterBusy("another admin session is logged in")
         if result == "5":
             raise RouterError("router rejected the admin login (wrong credentials?)")
         if "jwt_local" not in self.cookie:
             raise RouterError(f"router login produced no session cookie (response {result[:60]!r})")
+
+    def logout(self):
+        """Immediately close the router admin session and discard its cookie."""
+        if not self.cookie:
+            return
+        try:
+            self._open("/LGO_logout.htm", timeout=8)
+        except Exception as exc:
+            log.info("Router logout request failed (cookie discarded anyway): %s", exc)
+        finally:
+            self.cookie.clear()
+
+    def takeover_fetch_dns(self):
+        """Force session takeover, read DNS settings; caller must call logout() right away."""
+        # Same path as clicking "Yes" on the router's multi_login.html prompt.
+        try:
+            self._open("/change_user.html")
+            self._open("/index.htm")
+        except Exception as exc:
+            log.info("Router takeover navigation warning: %s", exc)
+        try:
+            _, html = self._open("/BAS_ether.htm")
+            if "ether_get_dns_assign" in html:
+                return parse_router_dns(html)
+        except Exception as exc:
+            log.info("Router takeover page read failed: %s", exc)
+        # After accepting takeover, retry a fresh login once.
+        self.cookie = {}
+        self.login()
+        _, html = self._open("/BAS_ether.htm")
+        if "ether_get_dns_assign" in html:
+            return parse_router_dns(html)
+        raise RouterParseError("WAN DNS page not accessible after takeover")
 
     def fetch_dns(self):
         if not self.cookie:
@@ -1430,50 +1463,65 @@ def _try_send(config, subject, body):
 
 
 def _router_check(config, state, save, router_client):
-    """Fetch router DNS, update cookie/failure state, return (snapshot|None, error|None)."""
+    """Fetch router DNS, update state, and always close the router admin session.
+
+    Failures never email. After `failure_threshold` consecutive failures the
+    monitor forces a session takeover (kicking any logged-in admin), reads the
+    DNS settings, and immediately logs out again.
+    """
     router_cfg = config.get("router", {})
+
+    def _safe_logout():
+        if router_client.cookie:
+            router_client.logout()
+
     try:
         snap = router_client.fetch_dns()
+        _safe_logout()
         state["router_cookie"] = router_client.cookie
         prev_failures = state.get("router_failures", 0)
-        was_alerted = state.get("router_failure_alerted", False)
         state["router_failures"] = 0
-        state["router_failure_alerted"] = False
+        state.pop("router_failure_alerted", None)
         save()
         if prev_failures:
             log.info("Router DNS check recovered after %d failure(s)", prev_failures)
-        if was_alerted:
-            log.info("Router monitoring recovered (failure alert flag cleared)")
         return snap, None
     except RouterBusy as exc:
-        # Another admin session is logged into the router UI. This is normal and
-        # must not count toward the failure-alert threshold.
         err = str(exc)
-        log.info("Router check skipped: %s", err)
-        state["router_cookie"] = router_client.cookie
-        save()
-        return None, err
+        log.info("Router check skipped (busy): %s", err)
+        _safe_logout()
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
         log.warning("Router DNS check failed: %s", err)
+        _safe_logout()
 
     state["router_cookie"] = router_client.cookie
     failures = int(state.get("router_failures", 0)) + 1
     state["router_failures"] = failures
-    threshold = int(router_cfg.get("failure_threshold", 3))
-    if failures >= threshold and not state.get("router_failure_alerted") and not maintenance_activity():
-        body = (
-            "Pi-hole Watch — router DNS monitor not working\n"
-            f"Host: {socket.gethostname()}\n"
-            f"Time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
-            f"Consecutive failures: {failures}\n"
-            f"Last error: {err}\n\n"
-            "The Pi-hole file monitor is unaffected. If the router firmware was "
-            "updated, the page layout may have changed and the parser needs an "
-            "update. You will not receive this warning again until it recovers."
-        )
-        if _try_send(config, "[ALERT] Router DNS monitor cannot read router", body):
-            state["router_failure_alerted"] = True
+    threshold = max(1, int(router_cfg.get("failure_threshold", 3)))
+
+    if failures >= threshold:
+        log.warning(
+            "Router check failed %d time(s); forcing session takeover to read DNS "
+            "settings (no email sent for this)", failures)
+        try:
+            snap = router_client.takeover_fetch_dns()
+        except Exception as exc:
+            takeover_err = f"{type(exc).__name__}: {exc}"
+            log.warning("Router takeover check failed (no email sent): %s", takeover_err)
+            _safe_logout()
+            state["router_cookie"] = router_client.cookie
+            save()
+            return None, f"{err}; takeover failed: {takeover_err}"
+        else:
+            _safe_logout()
+            state["router_cookie"] = router_client.cookie
+            state["router_failures"] = 0
+            state.pop("router_failure_alerted", None)
+            log.info("Router session takeover succeeded: settings read and session closed (no failure email)")
+            save()
+            return snap, None
+
     save()
     return None, err
 
