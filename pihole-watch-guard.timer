@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic independent stop-watchdog for Pi-hole watchdog
+
+[Timer]
+OnBootSec=150s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=pihole-watch-guard.service
+Persistent=true
+
+[Install]
+WantedBy=timers.target

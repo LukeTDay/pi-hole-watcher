@@ -8,6 +8,57 @@ It uses only Python's standard library, stores its files outside Pi-hole's own
 directories, and does not call Pi-hole internals or OS mail tools — so Pi-hole and
 Raspberry Pi OS updates do not remove or replace it.
 
+## Agents / automation: MUST pause monitoring before editing
+
+**Before editing `watch.py`, `guard.py`, systemd units, `config.json`, or any
+blocklist/local blocklist, call the suspension function first.** The running
+watchdog hashes its own source, units, configuration/email settings, blocklist
+configuration, and local blocklist files. An edit outside an approved suspension
+sends an integrity alert to the stored account (even if the configured email
+recipient list was changed) and records the old/new hashes in
+`/var/lib/pihole-watch/integrity.json`.
+
+Temporary pause (reason is required; maximum 3600 seconds per request):
+
+```bash
+sudo python3 /opt/pihole-watch/watch.py --suspend 300 --reason "updating watchdog code"
+```
+
+Or from another Python program running as root:
+
+```python
+import sys
+sys.path.insert(0, "/opt/pihole-watch")
+import watch
+watch.suspend_monitoring("updating watchdog code", 300)
+```
+
+The daemon emails the stored account with the reason, pauses all monitoring/change
+emails (including integrity alerts) until the timer expires, then refreshes all
+baselines silently (recording authorized differences in integrity history and
+adopting any recipient changes made during the pause). Wait ~2 seconds after
+requesting suspension before editing/restarting. If the email cannot be delivered,
+the pause is rejected.
+
+Permanent close/disarm (reason is required):
+
+```bash
+sudo python3 /opt/pihole-watch/watch.py --close --reason "decommissioning watchdog"
+```
+
+Or from another Python program running as root:
+
+```python
+watch.close_monitoring("decommissioning watchdog")
+```
+
+The daemon emails the stored account with the reason, saves `closed: true` in
+`state.json`, and exits cleanly. The service stays stopped (`Restart=on-failure`);
+the independent stop-watchdog stays silent because an authorized close recorded
+the reason. To re-enable after a close, stop the service, clear the `closed*` keys
+from `/var/lib/pihole-watch/state.json` as root, and start `pihole-watch.service`
+again.
+
 ## What it watches
 
 | Source | What is monitored |
@@ -113,6 +164,37 @@ Body sections:
 A clearly labelled sample email mode (`--mock-email`) simulates changes and adds
 `*** SAMPLE / MOCK ALERT — DEMO ONLY ***` at the top.
 
+## Self-integrity watch
+
+`watch.py` keeps a SHA-256 baseline and historic differences in
+`/var/lib/pihole-watch/integrity.json` (`600 root:root`) covering:
+
+- watchdog source (`watch.py`) and independent guard source (`guard.py`)
+- systemd units (`pihole-watch.service`, guard unit/timer)
+- `/etc/pihole-watch/config.json` (email lists, sensitive-list rules, router config)
+- Pi-hole `gravity.db` adlist configuration/groups and enabled state
+- contents of local `file://` blocklist files (labeled generically in emails)
+
+On first run the baseline is created silently. Every ~2 seconds the daemon compares
+current hashes against the baseline (at startup too, so an edit followed by a
+restart is detected). A change emails the stored integrity account with changed
+item names and old → new SHA-256 hashes, records history, and updates the baseline;
+the stored recipient list and SMTP settings in the baseline are used rather than a
+possibly tampered live config. If the baseline file disappears, an alert is sent
+before a new one is created. While suspended, watching/emailing pauses and
+baselines refresh silently at expiry.
+
+## Independent stop-watchdog
+
+`pihole-watch-guard.timer` runs `guard.py` every 60 seconds from outside the main
+process. If `pihole-watch.service` is stopped/failed, guard waits 10 seconds to
+ignore quick restarts, then emails the stored account once per outage. It stays
+quiet during normal shutdown/reboot (`systemctl is-system-running` is
+`stopping`/targets active), during the 120-second boot grace, and when `state.json`
+has an authorized `closed` flag with a reason. If the main watchdog is restored,
+guard clears its outage marker for future outages. Guard uses the stored email
+snapshot from `integrity.json` (falling back to `config.json`).
+
 ## Update suppression and tracked changes
 
 **Update activity is suppressed; manual configuration changes are tracked.**
@@ -154,7 +236,7 @@ Requirements: Raspberry Pi OS / Debian with systemd, **Pi-hole v6**
 ```bash
 git clone https://github.com/LukeTDay/pi-hole-watcher.git
 cd pi-hole-watcher
-sudo ./install.sh
+sudo bash ./install.sh
 ```
 
 Then edit the configuration and start the service:
@@ -224,6 +306,10 @@ The installer creates:
 
 After changing config, restart: `sudo systemctl restart pihole-watch`.
 
+**Do not edit config or restart for a modification without first suspending** (see
+“Agents / automation” above), otherwise the self-integrity watch will alert the
+stored account.
+
 ## Service management
 
 ```bash
@@ -234,9 +320,11 @@ sudo tail -f /var/log/pihole-watch.log
 ```
 
 The unit runs as root, is enabled at boot (`multi-user.target`), uses
-`Restart=always` with `RestartSec=10`, and sets `StartLimitIntervalSec=0` so systemd
-keeps retrying indefinitely after crashes. All paths are absolute; it does not depend
-on the current working directory.
+`Restart=on-failure` with `RestartSec=10`, and sets `StartLimitIntervalSec=0` so
+systemd keeps retrying indefinitely after crashes, while a clean `--close` exit (0)
+stays disabled. All paths are absolute; it does not depend on the current working
+directory. The separate guard timer is enabled with
+`pihole-watch-guard.timer`.
 
 ## CLI options
 
@@ -246,7 +334,14 @@ sudo python3 /opt/pihole-watch/watch.py --test-email     # send one test email w
 sudo python3 /opt/pihole-watch/watch.py --mock-email     # send one clearly labelled demo alert
 sudo python3 /opt/pihole-watch/watch.py --check-router   # print parsed router DNS settings
 sudo python3 /opt/pihole-watch/watch.py --snapshot       # print current Pi-hole snapshot
+sudo python3 /opt/pihole-watch/watch.py --suspend 300 --reason "maintenance"  # pause temporarily
+sudo python3 /opt/pihole-watch/watch.py --close --reason "decommissioning"    # permanent close
 ```
+
+Python API for external programs (run as root):
+
+- `suspend_monitoring(reason, seconds, requested_by=None)`
+- `close_monitoring(reason, requested_by=None)`
 
 ## Router DNS monitoring notes
 
@@ -301,7 +396,9 @@ To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` t
 | Path | Purpose |
 |---|---|
 | `watch.py` | Monitor daemon + CLI (stdlib only) |
+| `guard.py` | Independent stop-watchdog (installed to `/usr/local/lib/pihole-watch/guard.py`) |
 | `pihole-watch.service` | systemd unit |
+| `pihole-watch-guard.service` / `pihole-watch-guard.timer` | independent stop-watchdog units |
 | `config.example.json` | Sanitized configuration template |
 | `install.sh` | Installer/updater |
 | `README.md` | This document |
@@ -314,3 +411,12 @@ To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` t
 - Alerts include configuration values (domains, DNS servers) but no passwords,
   app passwords, or session cookies.
 - Blocklist names, URLs, and comments are redacted from all emails.
+- Self-integrity detects edits to the watchdog source/units/config/blocklist config
+  and local blocklist files, including edits followed by a restart.
+- Important limits: an attacker with root can stop/disable both services, alter
+  `integrity.json`/`state.json`, edit code to remove checks, or block SMTP; an
+  edit+revert between ~2s integrity polls (without restart) can be missed; direct
+  `gravity` table domain edits are not hashed (adlist config/local list files are);
+  stopping the guard timer alone is not detected by the main process. Use OS-level
+  controls (immutable files, restricted sudo, remote logging/backup) for stronger
+  protection.

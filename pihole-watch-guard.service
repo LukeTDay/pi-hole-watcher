@@ -1,0 +1,10 @@
+[Unit]
+Description=Independent stop-watchdog for Pi-hole watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /usr/local/lib/pihole-watch/guard.py
+TimeoutStartSec=60
+ProtectHome=yes

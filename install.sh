@@ -29,6 +29,8 @@ fi
 install -d -m 755 -o root -g root /opt/pihole-watch
 install -m 755 -o root -g root "${REPO_DIR}/watch.py" /opt/pihole-watch/watch.py
 install -m 644 -o root -g root "${REPO_DIR}/README.md" /opt/pihole-watch/README.md
+install -d -m 755 -o root -g root /usr/local/lib/pihole-watch
+install -m 755 -o root -g root "${REPO_DIR}/guard.py" /usr/local/lib/pihole-watch/guard.py
 
 install -d -m 700 -o root -g root /etc/pihole-watch
 install -d -m 700 -o root -g root /var/lib/pihole-watch
@@ -42,9 +44,11 @@ else
 fi
 
 install -m 644 -o root -g root "${REPO_DIR}/pihole-watch.service" /etc/systemd/system/pihole-watch.service
+install -m 644 -o root -g root "${REPO_DIR}/pihole-watch-guard.service" /etc/systemd/system/pihole-watch-guard.service
+install -m 644 -o root -g root "${REPO_DIR}/pihole-watch-guard.timer" /etc/systemd/system/pihole-watch-guard.timer
 
-python3 -m py_compile /opt/pihole-watch/watch.py
-rm -rf /opt/pihole-watch/__pycache__
+python3 -m py_compile /opt/pihole-watch/watch.py /usr/local/lib/pihole-watch/guard.py
+rm -rf /opt/pihole-watch/__pycache__ /usr/local/lib/pihole-watch/__pycache__
 
 systemctl daemon-reload
 
@@ -57,11 +61,12 @@ contains placeholders.
 1. Edit /etc/pihole-watch/config.json (SMTP credentials, recipient, router credentials).
 2. Test email delivery:
      sudo python3 /opt/pihole-watch/watch.py --test-email
-3. Enable and start the monitor:
-     sudo systemctl enable --now pihole-watch
+3. Enable and start the monitor and its independent stop-watchdog:
+     sudo systemctl enable --now pihole-watch pihole-watch-guard.timer
 EOF
 else
-  systemctl enable --now pihole-watch
-  echo "Installed and started pihole-watch.service"
+  systemctl enable --now pihole-watch pihole-watch-guard.timer
+  systemctl restart pihole-watch-guard.timer
+  echo "Installed and started pihole-watch.service + pihole-watch-guard.timer"
   systemctl --no-pager --full status pihole-watch | head -20 || true
 fi

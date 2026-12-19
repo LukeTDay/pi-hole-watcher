@@ -15,6 +15,7 @@ Sends one overview email per state change. No repeats while unchanged.
 import argparse
 import base64
 import copy
+import getpass
 import hashlib
 import html as html_lib
 import json
@@ -48,6 +49,16 @@ DNSMASQ_D = Path("/etc/dnsmasq.d")
 ETC_HOSTS = Path("/etc/hosts")
 DEFAULT_STATE = "/var/lib/pihole-watch/state.json"
 DEFAULT_LOG = "/var/log/pihole-watch.log"
+INTEGRITY_PATH = "/var/lib/pihole-watch/integrity.json"
+SUSPEND_REQUEST_PATH = "/var/lib/pihole-watch/suspend_request.json"
+CLOSE_REQUEST_PATH = "/var/lib/pihole-watch/close_request.json"
+INTEGRITY_INTERVAL = 2.0
+MAX_SUSPEND_SECONDS = 3600
+WATCH_SOURCE_PATH = Path(__file__).resolve()
+WATCH_SERVICE_PATH = Path("/etc/systemd/system/pihole-watch.service")
+GUARD_SOURCE_PATH = Path("/usr/local/lib/pihole-watch/guard.py")
+GUARD_SERVICE_PATH = Path("/etc/systemd/system/pihole-watch-guard.service")
+GUARD_TIMER_PATH = Path("/etc/systemd/system/pihole-watch-guard.timer")
 
 # Package/Pi-hole update commands (manual or automatic) do not generate alerts.
 # Must match mutating commands only: e.g. dpkg --print-foreign-architectures or
@@ -158,6 +169,555 @@ def save_state(path, state):
         os.fsync(f.fileno())
     os.chmod(tmp, 0o600)
     os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------
+# Self-integrity, temporary suspension, and permanent close
+# --------------------------------------------------------------------------
+
+class IntegrityReadError(Exception):
+    pass
+
+
+def _sha256_file_digest(path):
+    """Return a content digest dict for a file; missing files are recorded explicitly."""
+    try:
+        h = hashlib.sha256()
+        size = 0
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                size += len(chunk)
+        return {"sha256": h.hexdigest(), "size": size}
+    except FileNotFoundError:
+        return {"missing": True}
+    except OSError as exc:
+        raise IntegrityReadError(f"cannot read {path}: {exc}") from exc
+
+
+def _sha256_json(data):
+    h = hashlib.sha256(
+        json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    return {"sha256": h.hexdigest()}
+
+
+def _integrity_adlists_and_local_files():
+    try:
+        con = sqlite3.connect(f"file:{GRAVITY_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            con.execute("PRAGMA busy_timeout=5000")
+            rows = con.execute(
+                "SELECT id, address, enabled, type, comment FROM adlist ORDER BY id"
+            ).fetchall()
+            items = []
+            local_paths = []
+            for aid, address, enabled, typ, comment in rows:
+                groups = [
+                    int(r[0]) for r in con.execute(
+                        "SELECT group_id FROM adlist_by_group WHERE adlist_id=? ORDER BY group_id",
+                        (aid,),
+                    )
+                ]
+                items.append([int(aid), address or "", int(enabled), int(typ), comment or "", groups])
+                addr = address or ""
+                if addr.startswith("file://"):
+                    parsed = urllib.parse.urlparse(addr)
+                    local_path = urllib.parse.unquote(parsed.path)
+                    if re.match(r"^/[A-Za-z]:/", local_path):
+                        local_path = local_path[1:]
+                    if local_path:
+                        local_paths.append(local_path)
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        raise IntegrityReadError(f"cannot read gravity adlists: {exc}") from exc
+    return items, sorted(set(local_paths))
+
+
+def collect_integrity_snapshot():
+    """Hash protected program/config/blocklist data for change detection."""
+    snap = {}
+    snap["source:watch.py"] = _sha256_file_digest(WATCH_SOURCE_PATH)
+    snap["source:guard.py"] = _sha256_file_digest(GUARD_SOURCE_PATH)
+    snap["service:pihole-watch.service"] = _sha256_file_digest(WATCH_SERVICE_PATH)
+    snap["service:pihole-watch-guard.service"] = _sha256_file_digest(GUARD_SERVICE_PATH)
+    snap["service:pihole-watch-guard.timer"] = _sha256_file_digest(GUARD_TIMER_PATH)
+    snap["config:/etc/pihole-watch/config.json"] = _sha256_file_digest(Path(CONFIG_PATH))
+    adlists, local_paths = _integrity_adlists_and_local_files()
+    snap["gravity:adlists"] = _sha256_json(adlists)
+    # Generic labels avoid exposing local blocklist filenames in alert emails.
+    for idx, local_path in enumerate(local_paths, 1):
+        snap[f"local_blocklist:{idx}"] = _sha256_file_digest(Path(local_path))
+    return snap
+
+
+def load_integrity(path=None):
+    p = Path(path or INTEGRITY_PATH)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise IntegrityReadError(f"cannot read integrity baseline {p}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("baseline"), dict):
+        raise IntegrityReadError(f"integrity baseline {p} is malformed")
+    return data
+
+
+def save_integrity(data, path=None):
+    p = Path(path or INTEGRITY_PATH)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(p) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def initialize_integrity(config):
+    email_cfg = copy.deepcopy(config.get("email", {}))
+    recipients = email_cfg.get("to", [])
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    recipients = [str(r) for r in recipients if str(r).strip()]
+    data = {
+        "version": 1,
+        "created": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "trusted_recipients": recipients,
+        "email_settings": email_cfg,
+        "baseline": collect_integrity_snapshot(),
+        "history": [],
+    }
+    save_integrity(data)
+    return data
+
+
+def _integrity_value_text(value):
+    if value is None:
+        return "(not present)"
+    if isinstance(value, dict):
+        if value.get("missing"):
+            return "MISSING"
+        if value.get("error"):
+            return f"ERROR: {value['error']}"
+        digest = value.get("sha256", "")
+        size = value.get("size")
+        if size is not None:
+            return f"sha256={digest} size={size}"
+        return f"sha256={digest}"
+    return str(value)
+
+
+def _integrity_diff(old, new):
+    diffs = []
+    for key in sorted(set(old) | set(new)):
+        ov = old.get(key)
+        nv = new.get(key)
+        if ov == nv:
+            continue
+        if key not in old:
+            action = "added"
+        elif key not in new:
+            action = "removed"
+        else:
+            action = "changed"
+        diffs.append({"key": key, "action": action, "old": ov, "new": nv})
+    return diffs
+
+
+def build_integrity_alert_body(hostname, now, diffs):
+    lines = [
+        "PI-HOLE WATCHDOG INTEGRITY ALERT",
+        "=================================",
+        f"Host: {hostname}",
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        "",
+        "WHAT KIND OF CHANGE HAPPENED",
+    ]
+    for d in diffs:
+        lines.append(f"  ! Protected item {d['action']}: {d['key']}")
+    lines += [
+        "",
+        "WHAT THIS MEANS",
+        "  * A protected watchdog file or configuration changed outside an approved pause.",
+        "  * Protected items include the program source, systemd units, email/config file,",
+        "    blocklist settings, and local blocklist files.",
+        "  * This alert went to the stored integrity account, not necessarily a modified config address.",
+        "  * If you did not expect this, inspect the host and the historic hashes below.",
+        "",
+        "TECHNICAL DETAILS (historic differences)",
+    ]
+    for d in diffs:
+        lines.append(f"{d['key']}: {d['action']}")
+        lines.append(f"  old: {_integrity_value_text(d['old'])}")
+        lines.append(f"  new: {_integrity_value_text(d['new'])}")
+    return "\n".join(lines) + "\n"
+
+
+def check_integrity(integrity):
+    """Compare protected files with the stored baseline.
+
+    Returns True when unchanged or an alert was delivered/recorded; False when an
+    alert could not be delivered and should be retried.
+    """
+    try:
+        current = collect_integrity_snapshot()
+    except IntegrityReadError as exc:
+        log.warning("Integrity snapshot unavailable (will retry): %s", exc)
+        return False
+
+    baseline = integrity.get("baseline") or {}
+    store_missing = not Path(INTEGRITY_PATH).exists()
+    diffs = _integrity_diff(baseline, current)
+    if store_missing:
+        diffs.insert(0, {
+            "key": "integrity:store",
+            "action": "removed",
+            "old": "present",
+            "new": "MISSING",
+        })
+    if not diffs:
+        return True
+
+    hostname = socket.gethostname()
+    now = datetime.now().astimezone()
+    subject = f"[ALERT] Watchdog protected files changed ({hostname})"
+    body = build_integrity_alert_body(hostname, now, diffs)
+
+    email_cfg = copy.deepcopy(integrity.get("email_settings") or {})
+    if not email_cfg:
+        log.error("Integrity alert cannot be sent: no stored email settings in baseline")
+        return False
+    trusted = integrity.get("trusted_recipients") or email_cfg.get("to") or []
+    if isinstance(trusted, str):
+        trusted = [trusted]
+    email_cfg["to"] = list(trusted)
+    try:
+        send_email(email_cfg, subject, body)
+    except Exception as exc:
+        log.error("Integrity alert email failed (will retry): %s: %s", type(exc).__name__, exc)
+        return False
+
+    now_iso = now.isoformat(timespec="seconds")
+    history = integrity.setdefault("history", [])
+    for d in diffs:
+        history.append({
+            "time": now_iso,
+            "time_unix": time.time(),
+            "key": d["key"],
+            "action": d["action"],
+            "old": d["old"],
+            "new": d["new"],
+        })
+    integrity["history"] = history[-200:]
+    integrity["baseline"] = current
+    save_integrity(integrity)
+    log.warning("Integrity change detected and reported: %s",
+                ", ".join(d["key"] for d in diffs))
+    return True
+
+
+def _ensure_integrity(config, state, save):
+    """Load baseline, create first one silently, or alert if a baseline vanished."""
+    p = Path(INTEGRITY_PATH)
+    if p.exists():
+        return load_integrity()
+    if state.get("integrity_initialized"):
+        hostname = socket.gethostname()
+        now = datetime.now().astimezone()
+        body = (
+            "PI-HOLE WATCHDOG INTEGRITY ALERT\n"
+            "=================================\n"
+            f"Host: {hostname}\n"
+            f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n\n"
+            "WHAT KIND OF CHANGE HAPPENED\n"
+            "  ! The integrity baseline file disappeared or was deleted\n\n"
+            "WHAT THIS MEANS\n"
+            "  * The watchdog's stored history/baseline at /var/lib/pihole-watch/integrity.json is missing.\n"
+            "  * A new baseline is created only after this alert is delivered to the configured account.\n"
+            "  * If you did not expect this, inspect the host before trusting future alerts.\n"
+        )
+        if not _try_send(config, "[ALERT] Watchdog integrity baseline missing", body):
+            return None
+        integrity = initialize_integrity(config)
+        log.warning("Integrity baseline was missing; alerted and created a new baseline")
+        return integrity
+    integrity = initialize_integrity(config)
+    state["integrity_initialized"] = True
+    save()
+    log.info("Integrity baseline created (protected files recorded; no email sent)")
+    return integrity
+
+
+def suspend_monitoring(reason, seconds, requested_by=None):
+    """Temporarily disable monitoring after emailing the stored account.
+
+    External programs can import this function or run:
+      sudo python3 /opt/pihole-watch/watch.py --suspend SECONDS --reason "why"
+    The daemon emails the stored integrity account with the reason, pauses
+    watching/alerting until the timer expires, then refreshes baselines silently.
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("A non-empty reason is required to suspend monitoring")
+    try:
+        secs = int(seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("seconds must be an integer") from exc
+    if secs < 1 or secs > MAX_SUSPEND_SECONDS:
+        raise ValueError(f"seconds must be between 1 and {MAX_SUSPEND_SECONDS}")
+    try:
+        requester = requested_by or getpass.getuser()
+    except Exception:
+        requester = "unknown"
+    req = {
+        "reason": reason.strip()[:500],
+        "seconds": secs,
+        "requested_by": requester,
+        "requested_at": time.time(),
+    }
+    path = Path(SUSPEND_REQUEST_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(path) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(req, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return req
+
+
+def close_monitoring(reason, requested_by=None):
+    """Permanently disable the watchdog after emailing the stored account.
+
+    External programs can import this function or run:
+      sudo python3 /opt/pihole-watch/watch.py --close --reason "why"
+    The daemon emails the stored account, records closed state, and exits cleanly.
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("A non-empty reason is required to close monitoring")
+    try:
+        requester = requested_by or getpass.getuser()
+    except Exception:
+        requester = "unknown"
+    req = {
+        "reason": reason.strip()[:500],
+        "requested_by": requester,
+        "requested_at": time.time(),
+    }
+    path = Path(CLOSE_REQUEST_PATH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(path) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(req, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return req
+
+
+def _fmt_ts(ts):
+    return datetime.fromtimestamp(float(ts)).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _stored_email_settings(integrity, config):
+    email_cfg = copy.deepcopy((integrity or {}).get("email_settings") or config.get("email", {}))
+    if not email_cfg:
+        return None
+    trusted = (integrity or {}).get("trusted_recipients")
+    if not trusted:
+        trusted = email_cfg.get("to") or []
+    if isinstance(trusted, str):
+        trusted = [trusted]
+    email_cfg = copy.deepcopy(email_cfg)
+    email_cfg["to"] = list(trusted)
+    return email_cfg
+
+
+def _process_suspend_request(config, state, integrity, save):
+    path = Path(SUSPEND_REQUEST_PATH)
+    if not path.exists():
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            req = json.load(f)
+    except Exception as exc:
+        log.warning("Discarding unreadable suspension request: %s", exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    reason = str(req.get("reason", "")).strip()
+    try:
+        seconds = int(req.get("seconds", 0))
+    except (TypeError, ValueError):
+        seconds = 0
+    if not reason or seconds < 1 or seconds > MAX_SUSPEND_SECONDS:
+        log.warning("Rejected invalid suspension request")
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    requested_by = str(req.get("requested_by") or "unknown")
+    now_ts = time.time()
+    hostname = socket.gethostname()
+    now = datetime.now().astimezone()
+    resume_dt = datetime.fromtimestamp(now_ts + seconds).astimezone()
+    body = (
+        "WATCHDOG MONITORING PAUSED\n"
+        "==========================\n"
+        f"Host: {hostname}\n"
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        f"Requested by: {requested_by}\n"
+        f"Duration: {seconds} seconds\n"
+        f"Resumes: {resume_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        f"Reason: {reason}\n\n"
+        "WHAT THIS MEANS\n"
+        "  * Monitoring and change/tamper alert emails are paused until the resume time above.\n"
+        "  * The pause was requested by an external program/authorized caller with the reason above.\n"
+    )
+    subject = f"[NOTICE] Watchdog monitoring paused by {requested_by} ({hostname})"
+    email_cfg = _stored_email_settings(integrity, config)
+    try:
+        if not email_cfg:
+            raise RuntimeError("no stored email settings")
+        send_email(email_cfg, subject, body)
+    except Exception as exc:
+        log.error("Suspension request rejected; could not email stored account: %s: %s",
+                  type(exc).__name__, exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    old_until = float(state.get("suspended_until", 0) or 0)
+    expires = max(old_until, now_ts + seconds)
+    state["suspended_until"] = expires
+    state["suspend_reason"] = reason
+    state["suspend_requested_by"] = requested_by
+    state["suspend_requested_at"] = now_ts
+    save()
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    log.info("Monitoring suspended for %d seconds by %s; reason: %s", seconds, requested_by, reason)
+    return True
+
+
+def _process_close_request(config, state, integrity, save):
+    path = Path(CLOSE_REQUEST_PATH)
+    if not path.exists():
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            req = json.load(f)
+    except Exception as exc:
+        log.warning("Discarding unreadable close request: %s", exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    reason = str(req.get("reason", "")).strip()
+    if not reason:
+        log.warning("Rejected close request with no reason")
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    requested_by = str(req.get("requested_by") or "unknown")
+    now_ts = time.time()
+    hostname = socket.gethostname()
+    now = datetime.now().astimezone()
+    body = (
+        "WATCHDOG CLOSED\n"
+        "===============\n"
+        f"Host: {hostname}\n"
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        f"Requested by: {requested_by}\n"
+        f"Reason: {reason}\n\n"
+        "WHAT THIS MEANS\n"
+        "  * The Pi-hole watchdog has been closed and will stop monitoring and sending change alerts.\n"
+        "  * This is a persistent close; it will stay disabled after reboot until manually re-enabled.\n"
+        "  * The independent stop-watchdog will not report this closure because it was authorized with a reason.\n"
+    )
+    subject = f"[ALERT] Watchdog closed by {requested_by} ({hostname})"
+    email_cfg = _stored_email_settings(integrity, config)
+    try:
+        if not email_cfg:
+            raise RuntimeError("no stored email settings")
+        send_email(email_cfg, subject, body)
+    except Exception as exc:
+        log.error("Close request rejected; could not email stored account: %s: %s",
+                  type(exc).__name__, exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    state["closed"] = True
+    state["closed_reason"] = reason
+    state["closed_requested_by"] = requested_by
+    state["closed_at"] = now_ts
+    state.pop("suspended_until", None)
+    state.pop("suspend_reason", None)
+    state.pop("pending_email", None)
+    state.pop("pending_next_try", None)
+    save()
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    log.warning("Watchdog closed by %s; reason: %s", requested_by, reason)
+    return True
+
+
+def refresh_integrity_after_suspension(config, integrity, reason):
+    try:
+        current = collect_integrity_snapshot()
+    except IntegrityReadError as exc:
+        log.warning("Could not refresh integrity baseline after suspension: %s", exc)
+        return False
+    old = integrity.get("baseline") or {}
+    diffs = _integrity_diff(old, current)
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+    history = integrity.setdefault("history", [])
+    for d in diffs:
+        history.append({
+            "time": now_iso,
+            "time_unix": time.time(),
+            "key": d["key"],
+            "action": f"authorized_suspension_{d['action']}",
+            "old": d["old"],
+            "new": d["new"],
+            "reason": reason,
+        })
+    integrity["history"] = history[-200:]
+    integrity["baseline"] = current
+    email_cfg = copy.deepcopy(config.get("email", {}))
+    trusted = email_cfg.get("to", [])
+    if isinstance(trusted, str):
+        trusted = [trusted]
+    integrity["email_settings"] = email_cfg
+    integrity["trusted_recipients"] = [str(r) for r in trusted if str(r).strip()]
+    save_integrity(integrity)
+    log.info("Integrity baseline refreshed after suspension (%d authorized change(s))", len(diffs))
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -1842,6 +2402,28 @@ def run_daemon(config):
         except Exception as exc:
             log.error("Could not save state: %s", exc)
 
+    if state.get("closed"):
+        log.info("Watchdog is closed (%s); staying disabled",
+                 state.get("closed_reason", "no reason recorded"))
+        return
+
+    integrity = None
+    try:
+        integrity = _ensure_integrity(config, state, save)
+    except Exception as exc:
+        log.error("Could not load/create integrity baseline: %s", exc)
+    if integrity is not None:
+        suspended_until = float(state.get("suspended_until", 0) or 0)
+        if time.time() < suspended_until:
+            log.info("Suspension active until %s; skipping startup integrity check",
+                     _fmt_ts(suspended_until))
+        else:
+            try:
+                if not check_integrity(integrity):
+                    log.warning("Startup integrity alert not delivered; will retry")
+            except Exception as exc:
+                log.warning("Startup integrity check failed: %s", exc)
+
     router_client = RouterClient(router_cfg, state.get("router_cookie", {})) if router_enabled else None
 
     # Initial Pi-hole snapshot with a few retries.
@@ -1866,6 +2448,7 @@ def run_daemon(config):
     router_current = state.get("base_router")
     next_router = time.time()  # check immediately at startup
     next_pihole = time.time()
+    next_integrity = time.time() + INTEGRITY_INTERVAL
     next_block_check = time.time() + block_poll_interval
     flush_at = None
     maintenance_active = False
@@ -1879,6 +2462,79 @@ def run_daemon(config):
 
     while True:
         now = time.time()
+
+        # Control requests are honored even while suspended or during maintenance.
+        if _process_close_request(config, state, integrity, save):
+            log.info("Watchdog closed; exiting cleanly")
+            return
+        _process_suspend_request(config, state, integrity, save)
+
+        suspended_until = float(state.get("suspended_until", 0) or 0)
+        if suspended_until and now < suspended_until:
+            time.sleep(0.5)
+            continue
+        if suspended_until and now >= suspended_until:
+            suspend_reason = state.get("suspend_reason", "")
+            log.info("Monitoring suspension ended; refreshing baselines silently")
+            if integrity is not None:
+                try:
+                    refresh_integrity_after_suspension(config, integrity, suspend_reason)
+                except Exception as exc:
+                    log.warning("Post-suspension integrity baseline refresh failed: %s", exc)
+            try:
+                state["base_pihole"] = read_pihole_snapshot()
+                pihole_error_streak = 0
+            except Exception as exc:
+                log.warning("Post-suspension Pi-hole baseline refresh failed: %s", exc)
+            if router_enabled and router_client is not None:
+                try:
+                    fresh_router = router_client.fetch_dns()
+                    router_client.logout()
+                    router_current = fresh_router
+                    state["base_router"] = fresh_router
+                    state["router_cookie"] = router_client.cookie
+                    state["router_failures"] = 0
+                    state.pop("router_failure_alerted", None)
+                except Exception as exc:
+                    if router_client.cookie:
+                        router_client.logout()
+                    state["router_cookie"] = router_client.cookie
+                    log.warning("Post-suspension router baseline refresh failed: %s", exc)
+            for key in (
+                "suspended_until", "suspend_reason", "suspend_requested_by",
+                "suspend_requested_at", "pending_email", "pending_next_try",
+            ):
+                state.pop(key, None)
+            flush_at = None
+            maintenance_active = False
+            next_router = now
+            next_pihole = now
+            next_integrity = now
+            save()
+            continue
+
+        # Self-integrity: detect protected file/config/blocklist changes.
+        if now >= next_integrity:
+            next_integrity = now + INTEGRITY_INTERVAL
+            if integrity is None:
+                try:
+                    integrity = _ensure_integrity(config, state, save)
+                    if integrity is None:
+                        log.warning("Integrity baseline still unavailable; will retry")
+                        next_integrity = now + 60
+                    else:
+                        log.info("Integrity baseline loaded")
+                        next_integrity = now + 1
+                except Exception as exc:
+                    log.warning("Integrity baseline unavailable: %s", exc)
+                    next_integrity = now + 10
+            else:
+                try:
+                    if not check_integrity(integrity):
+                        next_integrity = now + 60
+                except Exception as exc:
+                    log.warning("Integrity check failed: %s", exc)
+                    next_integrity = now + 10
 
         # 0. Suppress alerts during/after automatic updates (apt/dpkg/unattended-upgrades,
         #    Pi-hole updater). Baseline is refreshed silently once activity ends.
@@ -2246,7 +2902,29 @@ def main():
     ap.add_argument("--mock-email", action="store_true", help="send a sample alert email (demo only)")
     ap.add_argument("--check-router", action="store_true", help="read router DNS settings and exit")
     ap.add_argument("--snapshot", action="store_true", help="print current snapshot and exit")
+    ap.add_argument("--suspend", type=int, metavar="SECONDS",
+                    help="temporarily pause monitoring (requires --reason)")
+    ap.add_argument("--close", action="store_true",
+                    help="permanently close/disable monitoring (requires --reason)")
+    ap.add_argument("--reason", help="reason supplied with --suspend or --close")
     args = ap.parse_args()
+
+    if args.suspend is not None or args.close:
+        if args.suspend is not None and args.close:
+            ap.error("use only one of --suspend or --close")
+        if not args.reason:
+            ap.error("--reason is required with --suspend or --close")
+        try:
+            if args.suspend is not None:
+                req = suspend_monitoring(args.reason, args.suspend)
+                print(f"Suspension request recorded for {req['seconds']}s: {req['reason']}")
+            else:
+                req = close_monitoring(args.reason)
+                print(f"Close request recorded: {req['reason']}")
+            return 0
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     config = load_config()
     setup_logging(config.get("log_file", DEFAULT_LOG))

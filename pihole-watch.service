@@ -10,7 +10,9 @@ StartLimitIntervalSec=0
 Type=simple
 User=root
 ExecStart=/usr/bin/python3 /opt/pihole-watch/watch.py
-Restart=always
+# Restart after crashes/failures indefinitely, but allow `--close` to exit 0
+# cleanly and remain disabled until manually re-enabled.
+Restart=on-failure
 RestartSec=10
 StandardOutput=journal
 StandardError=journal
