@@ -582,6 +582,12 @@ def get_local_ip():
         return None
 
 
+def router_dns_servers(router):
+    dns1 = router.get("wan_dns1") or "(none)"
+    dns2 = router.get("wan_dns2") or ""
+    return f"{dns1} / {dns2}" if dns2 else dns1
+
+
 def humanize_highlights(highlights, pihole_changed, router_changed, new_router=None):
     """Translate technical diff highlights into plain-English change types and meanings."""
     types = []
@@ -736,7 +742,7 @@ def humanize_highlights(highlights, pihole_changed, router_changed, new_router=N
             elif new_router is not None and new_router.get("wan_dns_mode_raw") == "1":
                 add("Router DNS was set to CUSTOM (static DNS)",
                     f"The router now uses manually configured DNS servers "
-                    f"({new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}). "
+                    f"({router_dns_servers(new_router)}). "
                     "If these point to Pi-hole, ad blocking works; otherwise DNS traffic may bypass Pi-hole.")
             else:
                 add("The router's DNS mode was changed",
@@ -1057,8 +1063,8 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
     if allow_relevant and blocking_new is not False:
         if any("ALLOWED" in t for t in human_types):
             parts.append("Website allowed through ad blocking")
-        else:
-            parts.append("Settings changed to allow content")
+        elif not pihole_subject_added:
+            parts.append("Pi-hole settings changed")
         pihole_subject_added = True
     if pihole_changed and not pihole_subject_added:
         if new_ftl != "active" and new_ftl != "unknown":
@@ -1090,7 +1096,7 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
     if new_router is not None:
         router_line = (
             f"Router DNS: {new_router.get('wan_dns_mode')} — "
-            f"{new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}"
+            f"{router_dns_servers(new_router)}"
         )
         if router_auto:
             router_line += "   [WARNING: DNS bypasses Pi-hole - ad blocking NOT working]"
@@ -1100,7 +1106,7 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         lines.append("WARNING: PI-HOLE BLOCKING IS NOT WORKING")
         lines.append("-----------------------------------------")
         lines.append("Your router is using AUTOMATIC (ISP) DNS:")
-        lines.append(f"  DNS servers: {new_router.get('wan_dns1')} / {new_router.get('wan_dns2')}")
+        lines.append(f"  DNS servers: {router_dns_servers(new_router)}")
         lines.append("Devices that use the router for DNS send their DNS requests to your ISP")
         lines.append("instead of Pi-hole, so ads and trackers are NOT being blocked.")
         lines.append(f"To make Pi-hole blocking work, set the router's DNS servers to {pihole_ip} (Pi-hole).")
@@ -1706,6 +1712,26 @@ def run_daemon(config):
                 save()
                 continue
 
+            # Refresh router state right before composing so an alert triggered by a
+            # Pi-hole change never carries a stale router DNS snapshot.
+            if router_enabled and router_client is not None:
+                try:
+                    fresh_router = router_client.fetch_dns()
+                    router_client.logout()
+                    state["router_cookie"] = router_client.cookie
+                    if state.get("base_router") is None:
+                        state["base_router"] = fresh_router
+                    router_current = fresh_router
+                    state["router_failures"] = 0
+                    state.pop("router_failure_alerted", None)
+                    save()
+                except Exception as exc:
+                    if router_client.cookie:
+                        router_client.logout()
+                    state["router_cookie"] = router_client.cookie
+                    log.info("Router refresh before alert failed (using last known state): %s", exc)
+                    save()
+
             if snapshot_differs(base_pihole, settled_pihole) or (
                 state.get("base_router") is not None
                 and router_current is not None
@@ -1771,7 +1797,7 @@ def overview_text(pihole, router):
     if router is not None:
         lines.append(
             f"Router WAN DNS: {router.get('wan_dns_mode')} — "
-            f"{router.get('wan_dns1')} / {router.get('wan_dns2')}"
+            f"{router_dns_servers(router)}"
         )
         if router.get("wan_dns_mode_raw") == "0":
             lines.append(
