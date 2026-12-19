@@ -18,8 +18,13 @@ sends an integrity alert to the stored account (even if the configured email
 recipient list was changed) and records the old/new hashes in
 `/var/lib/pihole-watch/integrity.json`.
 
-Edit/apply workflow for an authorized non-sudo editor (`pihole-dev` group, e.g.
-`normaluser`):
+Development and apply are separate roles:
+
+- `normaluser` has a writable dev clone at `/home/normaluser/pi-hole-watcher`
+  (not the live runtime). It can edit/commit/test there, but cannot edit
+  `/opt/pi-hole-watcher`, write control requests, restart the service, or use sudo.
+- A trusted editor in `pihole-dev` (or root/Luke) edits the live repository and
+  runs the apply workflow from `/opt/pihole-watch`:
 
 ```bash
 # 1. Pause monitoring and notify the stored account with the reason
