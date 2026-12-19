@@ -588,7 +588,24 @@ def router_dns_servers(router):
     return f"{dns1} / {dns2}" if dns2 else dns1
 
 
-def humanize_highlights(highlights, pihole_changed, router_changed, new_router=None):
+def router_points_to_pihole(router, pihole_ip):
+    if not router or router.get("wan_dns_mode_raw") != "1" or not pihole_ip:
+        return False
+    return any(
+        s and s == pihole_ip
+        for s in (router.get("wan_dns1"), router.get("wan_dns2"))
+    )
+
+
+def router_other_dns(router, pihole_ip):
+    return [
+        s for s in (router.get("wan_dns1"), router.get("wan_dns2"))
+        if s and s != pihole_ip
+    ]
+
+
+def humanize_highlights(highlights, pihole_changed, router_changed, new_router=None,
+                        pihole_ip=None):
     """Translate technical diff highlights into plain-English change types and meanings."""
     types = []
     meanings = []
@@ -740,18 +757,46 @@ def humanize_highlights(highlights, pihole_changed, router_changed, new_router=N
                     "Devices using the router for DNS go straight to your ISP instead of Pi-hole, "
                     "so ads and trackers are NOT being blocked.")
             elif new_router is not None and new_router.get("wan_dns_mode_raw") == "1":
-                add("Router DNS was set to CUSTOM (static DNS)",
-                    f"The router now uses manually configured DNS servers "
-                    f"({router_dns_servers(new_router)}). "
-                    "If these point to Pi-hole, ad blocking works; otherwise DNS traffic may bypass Pi-hole.")
+                servers_txt = router_dns_servers(new_router)
+                if router_points_to_pihole(new_router, pihole_ip):
+                    others = router_other_dns(new_router, pihole_ip)
+                    extra = (f" Note: another DNS server ({', '.join(others)}) is also configured; "
+                             "if Pi-hole is unavailable, clients may fall back to it." if others else "")
+                    add("Router DNS was set to CUSTOM (static DNS) — correctly pointing to Pi-hole",
+                        f"The router now uses {servers_txt}. {pihole_ip} is this Pi-hole device, "
+                        "so devices using the router for DNS are protected by Pi-hole ad blocking." + extra)
+                else:
+                    add("Router DNS was set to CUSTOM (static DNS) — NOT pointing to Pi-hole",
+                        f"The router now uses {servers_txt}. This does not match this Pi-hole "
+                        f"({pihole_ip}), so Pi-hole ad blocking is NOT working for devices using the router.")
             else:
                 add("The router's DNS mode was changed",
                     "The router switched how it chooses DNS servers. This can change which DNS server handles your internet traffic.")
             continue
         m = re.match(r"^Router (Primary|Secondary) WAN DNS changed: (.+)$", h)
         if m:
-            add(f"The router's {m.group(1).lower()} DNS server was changed: {m.group(2)}",
-                "The router's DNS server setting changed. Devices that get their DNS from the router may now use a different DNS provider, which can bypass Pi-hole ad blocking or redirect websites.")
+            label = m.group(1).lower()
+            if new_router is not None:
+                new_val = new_router.get("wan_dns1" if label == "primary" else "wan_dns2")
+            else:
+                new_val = ""
+            if new_val and new_val == pihole_ip:
+                add(f"The router's {label} DNS server was changed to Pi-hole ({new_val})",
+                    f"The router's {label} DNS now points to this Pi-hole device ({new_val}) — "
+                    "correct for Pi-hole ad blocking.")
+            elif not new_val:
+                if router_points_to_pihole(new_router, pihole_ip):
+                    add(f"The router's {label} DNS server was cleared",
+                        f"No {label} DNS server is configured on the router; the other DNS server "
+                        f"is this Pi-hole ({pihole_ip}), so this is fine.")
+                else:
+                    add(f"The router's {label} DNS server was cleared",
+                        f"No {label} DNS server is configured on the router. "
+                        f"Make sure the remaining DNS server points to Pi-hole ({pihole_ip}).")
+            else:
+                add(f"The router's {label} DNS server was changed: {m.group(2)}",
+                    f"The router's {label} DNS server now points to {new_val}, which is NOT this Pi-hole "
+                    f"({pihole_ip}). DNS traffic using that server may bypass Pi-hole ad blocking or redirect websites.")
             continue
 
     if not types:
@@ -1031,11 +1076,17 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
     if not pihole_changed and not router_changed:
         return None
 
+    if pihole_ip is None:
+        pihole_ip = get_local_ip() or "this Raspberry Pi"
     router_auto = (
         new_router is not None and new_router.get("wan_dns_mode_raw") == "0"
     )
-    if pihole_ip is None:
-        pihole_ip = get_local_ip() or "this Raspberry Pi"
+    router_custom = (
+        new_router is not None and new_router.get("wan_dns_mode_raw") == "1"
+    )
+    router_points = router_points_to_pihole(new_router, pihole_ip)
+    router_others = router_other_dns(new_router, pihole_ip) if router_custom else []
+    router_misconfigured = router_custom and not router_points
     # ---- Subject / severity ----
     high_severity = (
         blocking_new is False
@@ -1043,17 +1094,35 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         or router_changed
         or (new_ftl != "active" and new_ftl != "unknown")
         or router_auto
+        or router_misconfigured
     )
-    human_types, human_meanings = humanize_highlights(highlights, pihole_changed, router_changed, new_router)
+    human_types, human_meanings = humanize_highlights(
+        highlights, pihole_changed, router_changed, new_router, pihole_ip)
     if router_auto and not any("automatic" in m.lower() for m in human_meanings):
         human_meanings.insert(0,
             "IMPORTANT: The router is using AUTOMATIC ISP DNS, so devices using the router "
             "for DNS bypass Pi-hole. Pi-hole blocking is NOT working until the router's DNS "
             f"server is set to Pi-hole ({pihole_ip}).")
+    elif router_misconfigured and not any("does not match" in m.lower() or "do not point" in m.lower()
+                                          for m in human_meanings):
+        human_meanings.insert(0,
+            f"WARNING: The router uses CUSTOM DNS ({router_dns_servers(new_router)}) which does NOT "
+            f"point to this Pi-hole ({pihole_ip}). Pi-hole blocking is NOT working for devices using the router.")
+    elif router_points:
+        if not router_changed:
+            human_meanings.insert(0,
+                f"Router DNS is correctly pointing to this Pi-hole ({pihole_ip}) — devices using the "
+                "router for DNS go through Pi-hole.")
+        if router_others and not any("fall back" in m.lower() for m in human_meanings):
+            human_meanings.append(
+                f"Note: another router DNS server ({', '.join(router_others)}) is also configured; "
+                "if Pi-hole is unavailable, devices may fall back to it.")
     parts = []
     pihole_subject_added = False
     if router_auto:
         parts.append("Router DNS automatic - Pi-hole NOT blocking")
+    elif router_misconfigured:
+        parts.append("Router DNS not Pi-hole - blocking NOT working")
     if blocking_old is True and blocking_new is False:
         parts.append("Ad blocking turned OFF")
         pihole_subject_added = True
@@ -1074,7 +1143,10 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         else:
             parts.append("Pi-hole settings changed")
     if router_changed:
-        parts.append("Router DNS changed")
+        if router_points:
+            parts.append("Router DNS now points to Pi-hole")
+        elif not router_auto and not router_misconfigured:
+            parts.append("Router DNS changed")
     if not parts:
         parts.append("change detected")
     tag = "ALERT" if high_severity else "NOTICE"
@@ -1100,6 +1172,12 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         )
         if router_auto:
             router_line += "   [WARNING: DNS bypasses Pi-hole - ad blocking NOT working]"
+        elif router_points:
+            router_line += f"   [OK: points to Pi-hole ({pihole_ip}) - ad blocking working]"
+            if router_others:
+                router_line += f" (other DNS: {', '.join(router_others)})"
+        elif router_misconfigured:
+            router_line += f"   [WARNING: does NOT point to Pi-hole ({pihole_ip}) - ad blocking NOT working]"
         lines.append(router_line)
     if router_auto:
         lines.append("")
@@ -1109,6 +1187,27 @@ def compose_report(old_pihole, new_pihole, old_router, new_router, hostname, now
         lines.append(f"  DNS servers: {router_dns_servers(new_router)}")
         lines.append("Devices that use the router for DNS send their DNS requests to your ISP")
         lines.append("instead of Pi-hole, so ads and trackers are NOT being blocked.")
+        lines.append(f"To make Pi-hole blocking work, set the router's DNS servers to {pihole_ip} (Pi-hole).")
+        lines.append("")
+    elif router_points:
+        lines.append("")
+        lines.append("ROUTER DNS: CORRECTLY POINTING TO PI-HOLE")
+        lines.append("-----------------------------------------")
+        lines.append(f"Your router is using CUSTOM DNS: {router_dns_servers(new_router)}")
+        lines.append(f"{pihole_ip} is this Pi-hole device.")
+        lines.append("Devices that use the router for DNS are protected by Pi-hole ad blocking.")
+        if router_others:
+            lines.append(f"Note: {', '.join(router_others)} is also configured as a router DNS server;")
+            lines.append("if Pi-hole is unavailable, devices may fall back to it.")
+        lines.append("")
+    elif router_misconfigured:
+        lines.append("")
+        lines.append("WARNING: PI-HOLE BLOCKING IS NOT WORKING")
+        lines.append("-----------------------------------------")
+        lines.append("Your router is using CUSTOM DNS servers that do NOT include this Pi-hole:")
+        lines.append(f"  Router DNS servers: {router_dns_servers(new_router)}")
+        lines.append(f"  This Pi-hole: {pihole_ip}")
+        lines.append("Devices that use the router for DNS bypass Pi-hole, so ads and trackers are NOT being blocked.")
         lines.append(f"To make Pi-hole blocking work, set the router's DNS servers to {pihole_ip} (Pi-hole).")
         lines.append("")
     lines.append("WHAT KIND OF CHANGE HAPPENED")
@@ -1221,18 +1320,25 @@ def render_html(body):
         is_dashed_heading = bool(rest) and rest[0].strip() and set(rest[0].strip()) <= {"-"}
         if head_upper.startswith("WARNING:") or is_dashed_heading:
             content = rest[1:] if is_dashed_heading else rest
+            positive = ("CORRECT" in head_upper or "WORKING CORRECTLY" in head_upper)
+            if positive:
+                box_bg, box_border = "#f0fdf4", "#16a34a"
+                head_color, text_color = "#166534", "#14532d"
+            else:
+                box_bg, box_border = "#fef2f2", "#dc2626"
+                head_color, text_color = "#991b1b", "#7f1d1d"
             out.append(
-                '<div style="background:#fef2f2;border-left:4px solid #dc2626;'
+                f'<div style="background:{box_bg};border-left:4px solid {box_border};'
                 'border-radius:4px;padding:12px 14px;margin:16px 0;">'
-                f'<div style="font-weight:bold;color:#991b1b;margin-bottom:6px;">{esc(head)}</div>'
+                f'<div style="font-weight:bold;color:{head_color};margin-bottom:6px;">{esc(head)}</div>'
             )
             for line in content:
                 if not line.strip():
                     continue
                 if line.startswith(" "):
-                    out.append(f'<div style="color:#7f1d1d;margin:2px 0 2px 10px;">{esc(line.strip())}</div>')
+                    out.append(f'<div style="color:{text_color};margin:2px 0 2px 10px;">{esc(line.strip())}</div>')
                 else:
-                    out.append(f'<div style="color:#7f1d1d;margin:4px 0;">{esc(line)}</div>')
+                    out.append(f'<div style="color:{text_color};margin:4px 0;">{esc(line)}</div>')
             out.append("</div>")
             continue
 
@@ -1799,12 +1905,26 @@ def overview_text(pihole, router):
             f"Router WAN DNS: {router.get('wan_dns_mode')} — "
             f"{router_dns_servers(router)}"
         )
+        ip = get_local_ip() or "this Raspberry Pi"
         if router.get("wan_dns_mode_raw") == "0":
             lines.append(
                 "WARNING: Router is using AUTOMATIC ISP DNS - devices using the router "
                 "bypass Pi-hole, so Pi-hole blocking is NOT working. "
-                f"Set the router's DNS servers to {get_local_ip() or 'this Raspberry Pi'} (Pi-hole)."
+                f"Set the router's DNS servers to {ip} (Pi-hole)."
             )
+        elif router.get("wan_dns_mode_raw") == "1":
+            if router_points_to_pihole(router, ip):
+                lines.append(
+                    f"OK: Router custom DNS ({router_dns_servers(router)}) points to this Pi-hole ({ip}) - ad blocking working."
+                )
+                others = router_other_dns(router, ip)
+                if others:
+                    lines.append(f"Note: other router DNS configured: {', '.join(others)}")
+            else:
+                lines.append(
+                    f"WARNING: Router custom DNS ({router_dns_servers(router)}) does NOT point to this Pi-hole ({ip}) - "
+                    "Pi-hole blocking is NOT working."
+                )
     else:
         lines.append("Router WAN DNS: unavailable")
     return lines
@@ -1822,6 +1942,8 @@ def cmd_test_email(config):
             router = rc.fetch_dns()
         except Exception as exc:
             router_err = f"{type(exc).__name__}: {exc}"
+        finally:
+            rc.logout()
     lines = [
         "Pi-hole Watch — test notification",
         f"Host: {hostname}",
@@ -1900,7 +2022,10 @@ def cmd_mock_email(config):
 def cmd_check_router(config):
     rcfg = config.get("router", {})
     rc = RouterClient(rcfg)
-    snap = rc.fetch_dns()
+    try:
+        snap = rc.fetch_dns()
+    finally:
+        rc.logout()
     print(json.dumps(snap, indent=2, sort_keys=True))
     return 0
 
