@@ -17,6 +17,15 @@
     "interval": 300,
     "failure_threshold": 3
   },
+  "block_alerts": {
+    "enabled": false,
+    "recipients": ["recipient@example.com"],
+    "dedupe_seconds": 3600,
+    "poll_seconds": 2,
+    "sensitive_lists": [
+      {"match": "nsfw", "label": "Sensitive-content blocklist"}
+    ]
+  },
   "poll_interval": 2,
   "debounce_seconds": 3,
   "state_file": "/var/lib/pihole-watch/state.json",

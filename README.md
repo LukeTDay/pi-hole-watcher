@@ -38,6 +38,45 @@ mock email. Emails only say that a blocklist changed / was disabled / was added,
 plus enabled/disabled counts. This avoids triggering content keyword filters in
 mail clients.
 
+### Sensitive-content block alerts
+
+Optionally, the monitor can warn when Pi-hole blocks a request because the domain
+is on one of **your locally configured sensitive/suspicious blocklists**.
+
+Configure it in `/etc/pihole-watch/config.json` under `block_alerts`:
+
+```json
+"block_alerts": {
+  "enabled": true,
+  "recipients": ["alerts@example.com"],
+  "dedupe_seconds": 3600,
+  "poll_seconds": 2,
+  "sensitive_lists": [
+    {"match": "nsfw", "label": "Sensitive-content blocklist"},
+    {"match": "nosafesearch", "label": "Safe-search blocklist"}
+  ]
+}
+```
+
+- `sensitive_lists` is **local to your install** — each entry is a substring
+  `match` tested (case-insensitive) against each Pi-hole blocklist's URL and
+  comment. Add entries matching the lists you use; users with different lists
+  configure different matches. An optional neutral `label` is used only in local
+  logs (never in emails).
+- The monitor reads new rows from Pi-hole's query database (`pihole-FTL.db`),
+  maps the blocked query's `list_id` to its `adlist` record, and sends an alert
+  when the source matches a configured sensitive list. Pi-hole flushes its query
+  DB on `database.DBinterval` (default 60s), so alerts can lag by up to a minute.
+- Alerts are intentionally vague for privacy/keyword-filter safety: they say
+  **“A potentially suspicious URL was blocked”**, include the **device IP** that
+  Pi-hole saw and the time, and omit the blocked domain, blocklist name/URL, and
+  comments.
+- One alert is sent per batch (new sensitive blocks seen in a poll); repeated
+  blocks of the same domain are deduped using a SHA-256 hash for `dedupe_seconds`
+  (default 3600). No domain names are stored in `state.json` for this feature.
+- `recipients` is separate from the normal alert recipient list so sensitive-block
+  warnings can go to a different address during testing or in production.
+
 ### Non-spam guarantees
 
 - One email per distinct state change; no repeat emails while unchanged.
@@ -155,6 +194,15 @@ The installer creates:
     "password": "REPLACE_WITH_ROUTER_ADMIN_PASSWORD",
     "interval": 300,
     "failure_threshold": 3
+  },
+  "block_alerts": {
+    "enabled": false,
+    "recipients": ["recipient@example.com"],
+    "dedupe_seconds": 3600,
+    "poll_seconds": 2,
+    "sensitive_lists": [
+      {"match": "nsfw", "label": "Sensitive-content blocklist"}
+    ]
   },
   "poll_interval": 2,
   "debounce_seconds": 3,

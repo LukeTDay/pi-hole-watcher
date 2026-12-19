@@ -15,6 +15,7 @@ Sends one overview email per state change. No repeats while unchanged.
 import argparse
 import base64
 import copy
+import hashlib
 import html as html_lib
 import json
 import logging
@@ -41,6 +42,7 @@ CONFIG_PATH = "/etc/pihole-watch/config.json"
 PIHOLE_DIR = Path("/etc/pihole")
 PIHOLE_TOML = PIHOLE_DIR / "pihole.toml"
 GRAVITY_DB = PIHOLE_DIR / "gravity.db"
+FTL_QUERIES_DB = PIHOLE_DIR / "pihole-FTL.db"
 CUSTOM_LIST = PIHOLE_DIR / "hosts" / "custom.list"
 DNSMASQ_D = Path("/etc/dnsmasq.d")
 ETC_HOSTS = Path("/etc/hosts")
@@ -1565,6 +1567,184 @@ def maintenance_activity():
     return update_in_progress() or recent_update_marker()
 
 
+def _read_sqlite_rows(path, query, params=()):
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+        return con.execute(query, params).fetchall()
+    finally:
+        con.close()
+
+
+def _load_adlist_map():
+    rows = _read_sqlite_rows(
+        GRAVITY_DB,
+        "SELECT id, address, enabled, comment FROM adlist ORDER BY id",
+    )
+    return {
+        int(aid): {
+            "id": int(aid),
+            "address": address or "",
+            "enabled": bool(enabled),
+            "comment": comment or "",
+        }
+        for aid, address, enabled, comment in rows
+    }
+
+
+def _sensitive_list_match(adlist_row, rules):
+    haystack = f"{adlist_row.get('address', '')} {adlist_row.get('comment', '')}".lower()
+    for rule in rules:
+        if isinstance(rule, str):
+            pat, label = rule, "Sensitive-content blocklist"
+        else:
+            pat = str(rule.get("match", ""))
+            label = rule.get("label") or "Sensitive-content blocklist"
+        pat = pat.strip().lower()
+        if pat and pat in haystack:
+            return label
+    return None
+
+
+def _adlist_id_from_query_list_id(list_id, adlist_map):
+    """Map FTL's query list_id to an adlist id.
+
+    Pi-hole FTL v6 stores gravity block source as negative ids: adlist id 1 -> -3,
+    adlist id 2 -> -4, etc (two ids are reserved internally).
+    """
+    if list_id is None:
+        return None
+    try:
+        lid = int(list_id)
+    except (TypeError, ValueError):
+        return None
+    candidates = []
+    if lid < -2:
+        candidates.append(-lid - 2)
+    if lid > 0:
+        candidates.append(lid)
+    for aid in candidates:
+        if aid in adlist_map:
+            return aid
+    return None
+
+
+def build_block_alert_body(hostname, now, devices=None):
+    devices = sorted({d for d in (devices or []) if d})
+    device_line = ", ".join(devices) if devices else "(not reported)"
+    return (
+        "PI-HOLE BLOCK ALERT\n"
+        "===================\n"
+        f"Host: {hostname}\n"
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        f"Device: {device_line}\n"
+        "\n"
+        "WHAT KIND OF CHANGE HAPPENED\n"
+        "  ! A potentially suspicious URL was blocked\n"
+        "\n"
+        "WHAT THIS MEANS\n"
+        "  * Pi-hole blocked a request to a potentially suspicious website from a "
+        "sensitive-content blocklist. No action is needed.\n"
+        "  * The blocked site and blocklist name are intentionally not included in this alert.\n"
+    )
+
+
+def process_block_alerts(config, state, save):
+    """Check new Pi-hole queries for blocks sourced from configured sensitive lists.
+
+    Returns True if processed (or nothing to do), False if email delivery failed and
+    the batch should be retried later.
+    """
+    block_cfg = config.get("block_alerts", {})
+    if not block_cfg.get("enabled", False):
+        return True
+    rules = block_cfg.get("sensitive_lists") or []
+    recipients = block_cfg.get("recipients") or []
+    if isinstance(recipients, str):
+        recipients = [recipients]
+    if not rules or not recipients:
+        return True
+
+    max_row = _read_sqlite_rows(FTL_QUERIES_DB, "SELECT COALESCE(MAX(id), 0) FROM queries")
+    max_id = int(max_row[0][0]) if max_row else 0
+    if "last_block_query_id" not in state:
+        state["last_block_query_id"] = max_id
+        save()
+        return True
+    last_id = int(state.get("last_block_query_id", 0))
+    if max_id < last_id:
+        # Query database was rotated/cleared; restart from current tail.
+        state["last_block_query_id"] = max_id
+        state["block_alert_seen"] = {}
+        save()
+        return True
+    if max_id == last_id:
+        return True
+
+    rows = _read_sqlite_rows(
+        FTL_QUERIES_DB,
+        "SELECT id, timestamp, status, list_id, domain, client FROM queries "
+        "WHERE id > ? ORDER BY id LIMIT 2000",
+        (last_id,),
+    )
+    if not rows:
+        return True
+    adlist_map = _load_adlist_map()
+    seen = dict(state.get("block_alert_seen") or {})
+    dedupe = max(0.0, float(block_cfg.get("dedupe_seconds", 3600)))
+    now_ts = time.time()
+
+    matched = []
+    for qid, ts, status, list_id, domain, client in rows:
+        aid = _adlist_id_from_query_list_id(list_id, adlist_map)
+        if aid is None:
+            continue
+        adlist = adlist_map[aid]
+        if not adlist.get("enabled", True):
+            continue
+        label = _sensitive_list_match(adlist, rules)
+        if not label:
+            continue
+        domain = (domain or "").strip().lower().rstrip(".")
+        if not domain:
+            continue
+        key = hashlib.sha256(domain.encode("utf-8")).hexdigest()
+        last_alert = float(seen.get(key, 0))
+        if dedupe > 0 and now_ts - last_alert < dedupe:
+            continue
+        seen[key] = now_ts
+        matched.append((domain, label, (client or "").strip()))
+
+    new_last_id = int(rows[-1][0])
+    # Bound state size: drop hashes older than 7 days (or 2x dedupe window).
+    keep_window = max(dedupe * 2, 7 * 86400 if dedupe < 3 * 86400 else dedupe * 2)
+    seen = {k: v for k, v in seen.items() if now_ts - float(v) < keep_window}
+
+    if matched:
+        unique_labels = sorted({label for _, label, _ in matched})
+        devices = sorted({dev for _, _, dev in matched if dev})
+        log.info(
+            "Sensitive-content block alert: %d new blocked domain(s) from configured list(s) %s; device(s): %s",
+            len(matched), ", ".join(unique_labels), ", ".join(devices) or "(not reported)",
+        )
+        hostname = socket.gethostname()
+        now = datetime.now().astimezone()
+        body = build_block_alert_body(hostname, now, devices)
+        email_cfg = dict(config["email"])
+        email_cfg["to"] = recipients
+        subject = f"[ALERT] Potentially suspicious URL blocked ({hostname})"
+        try:
+            send_email(email_cfg, subject, body)
+        except Exception as exc:
+            log.error("Sensitive-content block alert email failed: %s: %s", type(exc).__name__, exc)
+            return False
+
+    state["last_block_query_id"] = new_last_id
+    state["block_alert_seen"] = seen
+    save()
+    return True
+
+
 def _try_send(config, subject, body):
     try:
         send_email(config["email"], subject, body)
@@ -1646,6 +1826,13 @@ def run_daemon(config):
     router_cfg = config.get("router", {})
     router_enabled = bool(router_cfg.get("enabled", True))
     router_interval = float(router_cfg.get("interval", 300))
+    block_cfg = config.get("block_alerts", {})
+    block_alerts_enabled = (
+        bool(block_cfg.get("enabled", False))
+        and bool(block_cfg.get("recipients"))
+        and bool(block_cfg.get("sensitive_lists"))
+    )
+    block_poll_interval = max(1.0, float(block_cfg.get("poll_seconds", 2)))
 
     state = load_state(state_path)
 
@@ -1679,6 +1866,7 @@ def run_daemon(config):
     router_current = state.get("base_router")
     next_router = time.time()  # check immediately at startup
     next_pihole = time.time()
+    next_block_check = time.time() + block_poll_interval
     flush_at = None
     maintenance_active = False
     maintenance_grace_until = 0.0
@@ -1800,6 +1988,18 @@ def run_daemon(config):
                     if (router_current != state.get("base_router") and not maintenance_active
                             and flush_at is None and not state.get("pending_email")):
                         flush_at = now + debounce
+
+        # 3b. Sensitive-content block alerts from configured local blocklists.
+        if block_alerts_enabled and now >= next_block_check:
+            next_block_check = now + block_poll_interval
+            try:
+                ok = process_block_alerts(config, state, save)
+                if not ok:
+                    next_block_check = now + 60
+                    log.warning("Sensitive-content block alert deferred; retrying in 60s")
+            except Exception as exc:
+                log.warning("Sensitive-content block alert check failed: %s", exc)
+                next_block_check = now + 10
 
         # 4. Debounced settle + one email per change.
         if not maintenance_active and flush_at is not None and now >= flush_at:
