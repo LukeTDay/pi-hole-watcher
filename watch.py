@@ -50,11 +50,15 @@ ETC_HOSTS = Path("/etc/hosts")
 DEFAULT_STATE = "/var/lib/pihole-watch/state.json"
 DEFAULT_LOG = "/var/log/pihole-watch.log"
 INTEGRITY_PATH = "/var/lib/pihole-watch/integrity.json"
-SUSPEND_REQUEST_PATH = "/var/lib/pihole-watch/suspend_request.json"
+CONTROL_DIR = "/var/lib/pihole-watch-control"
+SUSPEND_REQUEST_PATH = CONTROL_DIR + "/suspend_request.json"
+RESTART_REQUEST_PATH = CONTROL_DIR + "/restart_request.json"
 CLOSE_REQUEST_PATH = "/var/lib/pihole-watch/close_request.json"
 GUARD_STATE_PATH = "/var/lib/pihole-watch/guard_state.json"
 INTEGRITY_INTERVAL = 2.0
 MAX_SUSPEND_SECONDS = 3600
+RESTART_MIN_PAUSE_SECONDS = 30
+RESTART_GRACE_SECONDS = 120
 WATCH_SOURCE_PATH = Path(__file__).resolve()
 WATCH_SERVICE_PATH = Path("/etc/systemd/system/pihole-watch.service")
 GUARD_SOURCE_PATH = Path("/usr/local/lib/pihole-watch/guard.py")
@@ -458,11 +462,25 @@ def _ensure_integrity(config, state, save):
     return integrity
 
 
+def _write_control_request(path, payload):
+    p = Path(path)
+    if not p.parent.exists():
+        p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = str(p) + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
 def suspend_monitoring(reason, seconds, requested_by=None):
     """Temporarily disable monitoring after emailing the stored account.
 
     External programs can import this function or run:
-      sudo python3 /opt/pihole-watch/watch.py --suspend SECONDS --reason "why"
+      python3 /opt/pihole-watch/watch.py --suspend SECONDS --reason "why"
     The daemon emails the stored integrity account with the reason, pauses
     watching/alerting until the timer expires, then refreshes baselines silently.
     """
@@ -484,16 +502,39 @@ def suspend_monitoring(reason, seconds, requested_by=None):
         "requested_by": requester,
         "requested_at": time.time(),
     }
-    path = Path(SUSPEND_REQUEST_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = str(path) + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(req, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _write_control_request(SUSPEND_REQUEST_PATH, req)
+    return req
+
+
+def restart_monitoring(reason="restart requested", seconds=60, requested_by=None):
+    """Email the stored account, then restart the watchdog with new code.
+
+    External programs can import this function or run:
+      python3 /opt/pihole-watch/watch.py --restart --reason "why"
+    The daemon emails the stored account with the reason, pauses monitoring
+    around the restart, and exits so systemd restarts it with the updated code.
+    Baselines refresh silently when the pause expires.
+    """
+    reason_text = "restart requested" if reason is None else str(reason).strip()
+    if not reason_text:
+        reason_text = "restart requested"
+    try:
+        secs = int(seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("seconds must be an integer") from exc
+    if secs < 1 or secs > MAX_SUSPEND_SECONDS:
+        raise ValueError(f"seconds must be between 1 and {MAX_SUSPEND_SECONDS}")
+    try:
+        requester = requested_by or getpass.getuser()
+    except Exception:
+        requester = "unknown"
+    req = {
+        "reason": reason_text[:500],
+        "seconds": secs,
+        "requested_by": requester,
+        "requested_at": time.time(),
+    }
+    _write_control_request(RESTART_REQUEST_PATH, req)
     return req
 
 
@@ -515,16 +556,7 @@ def close_monitoring(reason, requested_by=None):
         "requested_by": requester,
         "requested_at": time.time(),
     }
-    path = Path(CLOSE_REQUEST_PATH)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = str(path) + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(req, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    _write_control_request(CLOSE_REQUEST_PATH, req)
     return req
 
 
@@ -630,6 +662,84 @@ def _process_suspend_request(config, state, integrity, save):
     except OSError:
         pass
     log.info("Monitoring suspended for %d seconds by %s; reason: %s", seconds, requested_by, reason)
+    return True
+
+
+def _process_restart_request(config, state, integrity, save):
+    path = Path(RESTART_REQUEST_PATH)
+    if not path.exists():
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            req = json.load(f)
+    except Exception as exc:
+        log.warning("Discarding unreadable restart request: %s", exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    reason = str(req.get("reason", "")).strip() or "restart requested"
+    try:
+        seconds = int(req.get("seconds", 60))
+    except (TypeError, ValueError):
+        seconds = 60
+    if seconds < 1 or seconds > MAX_SUSPEND_SECONDS:
+        log.warning("Rejected invalid restart request duration")
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+    requested_by = str(req.get("requested_by") or "unknown")
+    now_ts = time.time()
+    pause_seconds = max(seconds, RESTART_MIN_PAUSE_SECONDS)
+    hostname = socket.gethostname()
+    now = datetime.now().astimezone()
+    resume_dt = datetime.fromtimestamp(now_ts + pause_seconds).astimezone()
+    body = (
+        "WATCHDOG RESTARTING\n"
+        "===================\n"
+        f"Host: {hostname}\n"
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        f"Requested by: {requested_by}\n"
+        f"Reason: {reason}\n"
+        f"Pause duration: {pause_seconds} seconds\n"
+        f"Resumes: {resume_dt.strftime('%Y-%m-%d %H:%M:%S %Z')}\n\n"
+        "WHAT THIS MEANS\n"
+        "  * The watchdog is restarting now to apply the new changes.\n"
+        "  * Monitoring and change/tamper alert emails are paused while it restarts and until the resume time above.\n"
+        "  * Baselines refresh silently when the pause ends.\n"
+    )
+    subject = f"[NOTICE] Watchdog restarting by {requested_by} ({hostname})"
+    email_cfg = _stored_email_settings(integrity, config)
+    try:
+        if not email_cfg:
+            raise RuntimeError("no stored email settings")
+        send_email(email_cfg, subject, body)
+    except Exception as exc:
+        log.error("Restart request rejected; could not email stored account: %s: %s",
+                  type(exc).__name__, exc)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return False
+
+    old_until = float(state.get("suspended_until", 0) or 0)
+    expires = max(old_until, now_ts + pause_seconds)
+    state["suspended_until"] = expires
+    state["suspend_reason"] = reason
+    state["suspend_requested_by"] = requested_by
+    state["suspend_requested_at"] = now_ts
+    state["restart_authorized_until"] = now_ts + RESTART_GRACE_SECONDS
+    save()
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    log.warning("Watchdog restart requested by %s (email sent); reason: %s; exiting for restart",
+                requested_by, reason)
     return True
 
 
@@ -2428,12 +2538,17 @@ def run_daemon(config):
                  state.get("closed_reason", "no reason recorded"))
         return
 
-    if float(state.get("suspended_until", 0) or 0) > time.time():
+    suspended_now = float(state.get("suspended_until", 0) or 0) > time.time()
+    restart_marker = state.pop("restart_authorized_until", None)
+    if suspended_now or restart_marker is not None:
         inv = _systemd_invocation_id()
         if inv:
             state["authorized_invocation_id"] = inv
-            save()
             log.info("Restart during suspension recorded as authorized (invocation %s)", inv[:12])
+        if restart_marker is not None:
+            log.info("Authorized restart completed; new code is running")
+        if inv or restart_marker is not None:
+            save()
 
     integrity = None
     try:
@@ -2495,6 +2610,9 @@ def run_daemon(config):
         if _process_close_request(config, state, integrity, save):
             log.info("Watchdog closed; exiting cleanly")
             return
+        if _process_restart_request(config, state, integrity, save):
+            log.info("Watchdog restart requested; exiting for systemd restart")
+            return "restart"
         _process_suspend_request(config, state, integrity, save)
 
         suspended_until = float(state.get("suspended_until", 0) or 0)
@@ -2932,20 +3050,25 @@ def main():
     ap.add_argument("--snapshot", action="store_true", help="print current snapshot and exit")
     ap.add_argument("--suspend", type=int, metavar="SECONDS",
                     help="temporarily pause monitoring (requires --reason)")
+    ap.add_argument("--restart", action="store_true",
+                    help="email stored account, pause briefly, and restart with new code")
     ap.add_argument("--close", action="store_true",
                     help="permanently close/disable monitoring (requires --reason)")
-    ap.add_argument("--reason", help="reason supplied with --suspend or --close")
+    ap.add_argument("--reason", help="reason supplied with --suspend/--restart/--close")
     args = ap.parse_args()
 
-    if args.suspend is not None or args.close:
-        if args.suspend is not None and args.close:
-            ap.error("use only one of --suspend or --close")
-        if not args.reason:
+    if args.suspend is not None or args.restart or args.close:
+        if sum([args.suspend is not None, args.restart, args.close]) != 1:
+            ap.error("use only one of --suspend, --restart, or --close")
+        if not args.restart and not args.reason:
             ap.error("--reason is required with --suspend or --close")
         try:
             if args.suspend is not None:
                 req = suspend_monitoring(args.reason, args.suspend)
                 print(f"Suspension request recorded for {req['seconds']}s: {req['reason']}")
+            elif args.restart:
+                req = restart_monitoring(args.reason or "restart requested")
+                print(f"Restart request recorded: {req['reason']}")
             else:
                 req = close_monitoring(args.reason)
                 print(f"Close request recorded: {req['reason']}")
@@ -2967,9 +3090,12 @@ def main():
         return cmd_snapshot(config, include_router=False)
 
     try:
-        run_daemon(config)
+        result = run_daemon(config)
     except KeyboardInterrupt:
         return 0
+    if result == "restart":
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

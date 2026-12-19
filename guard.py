@@ -313,6 +313,10 @@ def main():
     if service_active():
         return handle_active(guard_state, state, boot, service_invocation_id())
 
+    if float(state.get("restart_authorized_until", 0) or 0) > time.time():
+        log.info("Authorized watchdog restart in progress; not alerting")
+        return 0
+
     guard_state["boot_id"] = boot
     inv = service_invocation_id()
     if inv and not guard_state.get("invocation_id"):

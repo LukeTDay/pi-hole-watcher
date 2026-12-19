@@ -34,6 +34,11 @@ install -m 755 -o root -g root "${REPO_DIR}/guard.py" /usr/local/lib/pihole-watc
 
 install -d -m 700 -o root -g root /etc/pihole-watch
 install -d -m 700 -o root -g root /var/lib/pihole-watch
+if getent group pihole-dev >/dev/null 2>&1; then
+  install -d -m 3770 -o root -g pihole-dev /var/lib/pihole-watch-control
+else
+  install -d -m 700 -o root -g root /var/lib/pihole-watch-control
+fi
 
 if [[ ! -f /etc/pihole-watch/config.json ]]; then
   install -m 600 -o root -g root "${REPO_DIR}/config.example.json" /etc/pihole-watch/config.json

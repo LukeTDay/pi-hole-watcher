@@ -18,19 +18,40 @@ sends an integrity alert to the stored account (even if the configured email
 recipient list was changed) and records the old/new hashes in
 `/var/lib/pihole-watch/integrity.json`.
 
-Temporary pause (reason is required; maximum 3600 seconds per request):
+Edit/apply workflow for an authorized non-sudo editor (`pihole-dev` group, e.g.
+`normaluser`):
 
 ```bash
-sudo python3 /opt/pihole-watch/watch.py --suspend 300 --reason "updating watchdog code"
+# 1. Pause monitoring and notify the stored account with the reason
+python3 /opt/pihole-watch/watch.py --suspend 300 --reason "fixing watchdog bug"
+# 2. Edit the repository files under /opt/pi-hole-watcher (e.g. watch.py)
+# 3. Email the stored account and restart the service with the new code
+python3 /opt/pihole-watch/watch.py --restart --reason "applying watchdog fix"
 ```
 
-Or from another Python program running as root:
+`--suspend` and `--restart` write requests to the group-writable control directory
+`/var/lib/pihole-watch-control`; no sudo is required for members of `pihole-dev`.
+The daemon itself (root) sends the email and performs the action. The pause/resume
+request is rejected if its email cannot be delivered. Suspension/restart are
+rejected if the daemon is not running (nothing processes the request).
+
+`--restart` sends a `[NOTICE] Watchdog restarting ...` email to the stored account
+and then exits with failure status so systemd (`Restart=on-failure`) relaunches the
+service with the updated code. It also pauses monitoring around the restart
+(default 60 seconds, minimum 30) and records the restart as authorized so the guard
+does not raise an outage/restart alert. Baselines refresh silently when that pause
+ends. If you already suspended first, the existing pause is kept/extended and a
+restart notice is still emailed.
+
+Or from another Python program (run as root or as a `pihole-dev` member):
 
 ```python
 import sys
 sys.path.insert(0, "/opt/pihole-watch")
 import watch
-watch.suspend_monitoring("updating watchdog code", 300)
+watch.suspend_monitoring("fixing watchdog bug", 300)
+watch.restart_monitoring("applying watchdog fix")          # emails + restarts
+watch.restart_monitoring("applying watchdog fix", 120)     # custom pause seconds
 ```
 
 The daemon emails the stored account with the reason, pauses all monitoring/change
@@ -40,7 +61,7 @@ adopting any recipient changes made during the pause). Wait ~2 seconds after
 requesting suspension before editing/restarting. If the email cannot be delivered,
 the pause is rejected.
 
-Permanent close/disarm (reason is required):
+Permanent close/disarm (reason is required; **root-only**):
 
 ```bash
 sudo python3 /opt/pihole-watch/watch.py --close --reason "decommissioning watchdog"
@@ -58,6 +79,10 @@ the independent stop-watchdog stays silent because an authorized close recorded
 the reason. To re-enable after a close, stop the service, clear the `closed*` keys
 from `/var/lib/pihole-watch/state.json` as root, and start `pihole-watch.service`
 again.
+
+**Security note:** anyone who can edit the repo and trigger `--restart` can cause
+that edited code to run as root when the service restarts. Only add trusted editors
+to `pihole-dev`; for untrusted editors keep repo/restart access root-only.
 
 ## What it watches
 
@@ -339,14 +364,16 @@ sudo python3 /opt/pihole-watch/watch.py --test-email     # send one test email w
 sudo python3 /opt/pihole-watch/watch.py --mock-email     # send one clearly labelled demo alert
 sudo python3 /opt/pihole-watch/watch.py --check-router   # print parsed router DNS settings
 sudo python3 /opt/pihole-watch/watch.py --snapshot       # print current Pi-hole snapshot
-sudo python3 /opt/pihole-watch/watch.py --suspend 300 --reason "maintenance"  # pause temporarily
+python3 /opt/pihole-watch/watch.py --suspend 300 --reason "maintenance"  # pause temporarily
+python3 /opt/pihole-watch/watch.py --restart --reason "applying fix"    # email + restart with new code
 sudo python3 /opt/pihole-watch/watch.py --close --reason "decommissioning"    # permanent close
 ```
 
-Python API for external programs (run as root):
+Python API for external programs (`pihole-dev` or root):
 
 - `suspend_monitoring(reason, seconds, requested_by=None)`
-- `close_monitoring(reason, requested_by=None)`
+- `restart_monitoring(reason="restart requested", seconds=60, requested_by=None)`
+- `close_monitoring(reason, requested_by=None)` (root-only)
 
 ## Router DNS monitoring notes
 
@@ -418,6 +445,9 @@ To deploy changes made elsewhere: `git -C /opt/pi-hole-watcher pull --ff-only` t
 - Blocklist names, URLs, and comments are redacted from all emails.
 - Self-integrity detects edits to the watchdog source/units/config/blocklist config
   and local blocklist files, including edits followed by a restart.
+- Anyone in `pihole-dev` can write repo files and request `--restart`, which makes
+  the edited code run as root on restart. Treat `pihole-dev` membership as trusted
+  code-editor access; for untrusted editors keep repo and restart access root-only.
 - Important limits: an attacker with root can stop/disable both services, alter
   `integrity.json`/`state.json`, edit code to remove checks, or block SMTP; an
   edit+revert between ~2s integrity polls (without restart) can be missed; direct
