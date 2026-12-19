@@ -188,12 +188,17 @@ baselines refresh silently at expiry.
 
 `pihole-watch-guard.timer` runs `guard.py` every 60 seconds from outside the main
 process. If `pihole-watch.service` is stopped/failed, guard waits 10 seconds to
-ignore quick restarts, then emails the stored account once per outage. It stays
-quiet during normal shutdown/reboot (`systemctl is-system-running` is
-`stopping`/targets active), during the 120-second boot grace, and when `state.json`
-has an authorized `closed` flag with a reason. If the main watchdog is restored,
-guard clears its outage marker for future outages. Guard uses the stored email
-snapshot from `integrity.json` (falling back to `config.json`).
+ignore quick restarts, then emails the stored account once per outage. It also
+tracks the service's systemd `InvocationID`: if the service is restarted quickly
+without a suspension or authorized close, guard emails a
+`[ALERT] Watchdog restarted unexpectedly` alert so a fast restart cannot bypass
+monitoring. It stays quiet during normal shutdown/reboot (`systemctl is-system-running`
+is `stopping`/targets active), during the 120-second boot grace, during a restart
+whose invocation ID was recorded by `watch.py` during an authorized suspension, and
+when `state.json` has an authorized `closed` flag with a reason. If the main
+watchdog is restored after an outage, guard clears its outage marker for future
+outages. Guard uses the stored email snapshot from `integrity.json` (falling back to
+`config.json`).
 
 ## Update suppression and tracked changes
 

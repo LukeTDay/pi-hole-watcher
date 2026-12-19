@@ -52,6 +52,7 @@ DEFAULT_LOG = "/var/log/pihole-watch.log"
 INTEGRITY_PATH = "/var/lib/pihole-watch/integrity.json"
 SUSPEND_REQUEST_PATH = "/var/lib/pihole-watch/suspend_request.json"
 CLOSE_REQUEST_PATH = "/var/lib/pihole-watch/close_request.json"
+GUARD_STATE_PATH = "/var/lib/pihole-watch/guard_state.json"
 INTEGRITY_INTERVAL = 2.0
 MAX_SUSPEND_SECONDS = 3600
 WATCH_SOURCE_PATH = Path(__file__).resolve()
@@ -531,6 +532,20 @@ def _fmt_ts(ts):
     return datetime.fromtimestamp(float(ts)).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def _systemd_invocation_id():
+    inv = os.environ.get("INVOCATION_ID", "").strip()
+    if inv:
+        return inv
+    try:
+        cp = subprocess.run(
+            ["systemctl", "show", "-p", "InvocationID", "--value", "pihole-watch.service"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return (cp.stdout or "").strip()
+    except Exception:
+        return ""
+
+
 def _stored_email_settings(integrity, config):
     email_cfg = copy.deepcopy((integrity or {}).get("email_settings") or config.get("email", {}))
     if not email_cfg:
@@ -679,6 +694,12 @@ def _process_close_request(config, state, integrity, save):
     state.pop("pending_email", None)
     state.pop("pending_next_try", None)
     save()
+    try:
+        Path(GUARD_STATE_PATH).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
     try:
         path.unlink()
     except OSError:
@@ -2406,6 +2427,13 @@ def run_daemon(config):
         log.info("Watchdog is closed (%s); staying disabled",
                  state.get("closed_reason", "no reason recorded"))
         return
+
+    if float(state.get("suspended_until", 0) or 0) > time.time():
+        inv = _systemd_invocation_id()
+        if inv:
+            state["authorized_invocation_id"] = inv
+            save()
+            log.info("Restart during suspension recorded as authorized (invocation %s)", inv[:12])
 
     integrity = None
     try:

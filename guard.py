@@ -113,6 +113,21 @@ def service_status_text():
     return out.strip() or "unavailable"
 
 
+def service_invocation_id():
+    _, out = systemctl(
+        "show", SERVICE_NAME, "--no-pager",
+        "--property=InvocationID", "--value",
+    )
+    return out.strip()
+
+
+def boot_id():
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return "unknown"
+
+
 def uptime_seconds():
     try:
         with open("/proc/uptime", "r", encoding="utf-8") as f:
@@ -136,6 +151,28 @@ def stored_email_settings():
     if config and isinstance(config.get("email"), dict):
         return dict(config["email"])
     return None
+
+
+def build_restarted_alert_body(hostname, now, status_text):
+    return (
+        "PI-HOLE WATCHDOG RESTARTED ALERT\n"
+        "================================\n"
+        f"Host: {hostname}\n"
+        f"Time: {now.strftime('%Y-%m-%d %H:%M:%S %Z')}\n"
+        "\n"
+        "WHAT KIND OF CHANGE HAPPENED\n"
+        "  ! The Pi-hole watchdog service was restarted without an approved pause\n"
+        "\n"
+        "WHAT THIS MEANS\n"
+        "  * The watchdog process was closed and a new process started unexpectedly.\n"
+        "  * A quick restart could otherwise bypass monitoring; the independent stop-watchdog noticed it.\n"
+        "  * This was not a system shutdown/reboot, an authorized close, or a restart during a suspension.\n"
+        "  * Check the integrity history and recent changes on the host.\n"
+        "\n"
+        "TECHNICAL DETAILS\n"
+        f"Service: {SERVICE_NAME}\n"
+        f"State: {status_text}\n"
+    )
 
 
 def build_stopped_alert_body(hostname, now, status_text):
@@ -204,13 +241,41 @@ def send_email(email_cfg, subject, body):
             pass
 
 
-def clear_guard_state():
-    try:
-        os.unlink(GUARD_STATE_PATH)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        log.warning("Could not clear guard state: %s", exc)
+def handle_active(guard_state, state, boot, invocation):
+    old_inv = guard_state.get("invocation_id") or ""
+    changed = bool(old_inv and invocation and old_inv != invocation)
+    authorized = False
+    if changed:
+        if invocation == state.get("authorized_invocation_id"):
+            authorized = True
+        elif float(state.get("suspended_until", 0) or 0) > time.time():
+            authorized = True
+        elif guard_state.get("down_alerted"):
+            # A prolonged outage was already alerted; the restore is part of it.
+            authorized = True
+    if changed and not authorized:
+        hostname = socket.gethostname()
+        now = datetime.now().astimezone()
+        status_text = service_status_text()
+        body = build_restarted_alert_body(hostname, now, status_text)
+        subject = f"[ALERT] Watchdog restarted unexpectedly ({hostname})"
+        email_cfg = stored_email_settings()
+        if not email_cfg:
+            log.error("Cannot send restart alert: no stored email settings available")
+            return 1
+        try:
+            send_email(email_cfg, subject, body)
+        except Exception as exc:
+            log.error("Restart alert email failed; will retry: %s: %s", type(exc).__name__, exc)
+            return 1
+        log.warning("Watchdog restarted unexpectedly; alert sent: %s", subject)
+
+    guard_state["boot_id"] = boot
+    guard_state["invocation_id"] = invocation or old_inv
+    for key in ("down_since", "down_alerted", "down_alerted_at", "status"):
+        guard_state.pop(key, None)
+    save_json(GUARD_STATE_PATH, guard_state)
+    return 0
 
 
 def main():
@@ -226,11 +291,15 @@ def main():
     if sys_state in ("starting", "initializing"):
         return 0
 
-    if service_active():
-        clear_guard_state()
-        return 0
+    boot = boot_id()
+    guard_state = load_json(GUARD_STATE_PATH) or {}
+    if guard_state.get("boot_id") and guard_state.get("boot_id") != boot:
+        guard_state = {}
 
-    # Brief grace so an intentional restart that succeeds in seconds is not an outage.
+    if service_active():
+        return handle_active(guard_state, state, boot, service_invocation_id())
+
+    # Brief grace so an intentional quick restart is not reported as an outage.
     if RECHECK_SECONDS > 0:
         time.sleep(RECHECK_SECONDS)
     if system_stopping():
@@ -242,15 +311,17 @@ def main():
     if sys_state in ("starting", "initializing"):
         return 0
     if service_active():
-        clear_guard_state()
-        return 0
+        return handle_active(guard_state, state, boot, service_invocation_id())
 
-    guard_state = load_json(GUARD_STATE_PATH) or {}
+    guard_state["boot_id"] = boot
+    inv = service_invocation_id()
+    if inv and not guard_state.get("invocation_id"):
+        guard_state["invocation_id"] = inv
     now_ts = time.time()
     if not guard_state.get("down_since"):
         guard_state["down_since"] = now_ts
         save_json(GUARD_STATE_PATH, guard_state)
-    if guard_state.get("alerted"):
+    if guard_state.get("down_alerted"):
         log.info("Watchdog outage already alerted; not repeating")
         return 0
 
@@ -268,8 +339,8 @@ def main():
     except Exception as exc:
         log.error("Stopped alert email failed; will retry: %s: %s", type(exc).__name__, exc)
         return 1
-    guard_state["alerted"] = True
-    guard_state["alerted_at"] = now_ts
+    guard_state["down_alerted"] = True
+    guard_state["down_alerted_at"] = now_ts
     guard_state["status"] = status_text
     save_json(GUARD_STATE_PATH, guard_state)
     log.warning("Watchdog stopped unexpectedly; alert sent: %s", subject)
